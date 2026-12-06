@@ -1,4 +1,5 @@
 # 神经网络可视化训练台
+hello, world
 
 2026-12-04 在 Windows 上完成首次 CPU 训练，并在独立 Python 进程中重新加载模型验证预测。Streamlit 页面与命令行入口共享 PyTorch 训练逻辑。
 
