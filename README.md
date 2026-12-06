@@ -6,11 +6,12 @@
 
 在项目目录运行：
 
-```powershell
-.\.venv\Scripts\python.exe -m streamlit run app.py --server.address 127.0.0.1 --server.port 8502
+```bash
+uv sync
+uv run python -m streamlit run app.py --server.address 127.0.0.1 --server.port 8502
 ```
 
-浏览器打开 http://127.0.0.1:8502 。当前项目环境使用 Streamlit 1.50.0，复用了本机已有的 PyTorch CPU 安装；新机器可按下方命令安装依赖。
+浏览器打开 http://127.0.0.1:8502 。依赖只在 `pyproject.toml` 声明，`uv sync` 按 `uv.lock` 在 `.venv` 中装出 Python 3.12 与 Streamlit 1.50.0 的完整环境。`torch` 通过 `[[tool.uv.index]]` 固定为 CPU 构建，不会下载 CUDA 运行库；若该镜像下载缓慢，把其中的 `url` 换成 `https://download.pytorch.org/whl/cpu` 再执行 `uv lock && uv sync`。
 
 1. 准备数据：内置演示仅使用模拟房价数据，可按默认配置进入训练。实际操作仅接受 CSV，需指定数值输入列和一个连续数值目标。两个入口分别保留当前会话的进度与结果。预览后确认如何处理无效行。
 2. 划分样本：设置训练、验证比例与随机种子，检查三个集合的实际行数。
@@ -21,17 +22,15 @@
 
 ## 环境与复现
 
-本次实际使用本机已有的 Python 3.9.13、PyTorch 2.8.0+cpu、NumPy 2.0.2。要在 Windows PowerShell 中从独立环境复现，在本项目目录运行：
+首次训练在 Windows、Python 3.9.13 上用本机已有的 PyTorch 2.8.0+cpu 完成。现在的项目环境由 `uv.lock` 决定：Python 3.12、PyTorch 2.8.0+cpu、NumPy 2.0.2。在本项目目录运行：
 
-```powershell
-py -3.9 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe train.py
-.\.venv\Scripts\python.exe train.py --predict 115 6 3 0.5
+```bash
+uv sync
+uv run python train.py
+uv run python train.py --predict 115 6 3 0.5
 ```
 
-本次实际运行的命令为 `python train.py` 和 `python train.py --predict 115 6 3 0.5`。训练所需依赖只有 PyTorch 和 NumPy。
+训练所需依赖只有 PyTorch 和 NumPy。
 
 ## 完成的训练流程
 
