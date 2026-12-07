@@ -1,71 +1,17 @@
-# 神经网络可视化训练台
-hello, world
+# Regression Workbench
 
-2026-12-04 在 Windows 上完成首次 CPU 训练，并在独立 Python 进程中重新加载模型验证预测。Streamlit 页面与命令行入口共享 PyTorch 训练逻辑。
-
-## 启动可视化平台
-
-在项目目录运行：
-
-```bash
-uv sync
-uv run python -m streamlit run app.py --server.address 127.0.0.1 --server.port 8502
+```sh
+uv run ai-system
 ```
 
-浏览器打开 http://127.0.0.1:8502 。依赖只在 `pyproject.toml` 声明，`uv sync` 按 `uv.lock` 在 `.venv` 中装出 Python 3.12 与 Streamlit 1.50.0 的完整环境。`torch` 通过 `[[tool.uv.index]]` 固定为 CPU 构建，不会下载 CUDA 运行库；若该镜像下载缓慢，把其中的 `url` 换成 `https://download.pytorch.org/whl/cpu` 再执行 `uv lock && uv sync`。
+Open <http://127.0.0.1:8502>. The Vue interface is served locally. Training and inference run on the CPU.
 
-1. 准备数据：内置演示仅使用模拟房价数据，可按默认配置进入训练。实际操作仅接受 CSV，需指定数值输入列和一个连续数值目标。两个入口分别保留当前会话的进度与结果。预览后确认如何处理无效行。
-2. 划分样本：设置训练、验证比例与随机种子，检查三个集合的实际行数。
-3. 搭建网络：选择 1～8 个隐藏层，修改每层宽度，核对拓扑与参数量。
-4. 训练与评估：设定轮数与学习率，观察进度和训练、验证曲线。训练结束后查看最佳轮次、原单位测试 MAE 和逐行预测。
+Use the housing demo or upload a numeric regression CSV (UTF-8 or GB18030, up to 16 MiB). Select input features and one target, confirm the split, configure the MLP, and train. Evaluation compares the MLP with linear regression, KNN, a decision tree, and a random forest on the same test set.
 
-上一步确认后才能继续。已确认设置留在同一页面，修改网络可沿用数据和划分。保存变化的上游设置后，受影响的下游配置与旧结果自动清除。
+Saved MLPs are stored in `runs/experiments.sqlite3` and appear in Evaluation for the same data, fields, and split. `data/diabetes_progression.csv` is an additional upload sample.
 
-## 环境与复现
-
-首次训练在 Windows、Python 3.9.13 上用本机已有的 PyTorch 2.8.0+cpu 完成。现在的项目环境由 `uv.lock` 决定：Python 3.12、PyTorch 2.8.0+cpu、NumPy 2.0.2。在本项目目录运行：
-
-```bash
-uv sync
-uv run python train.py
-uv run python train.py --predict 115 6 3 0.5
-```
-
-训练所需依赖只有 PyTorch 和 NumPy。
-
-## 完成的训练流程
-
-1. 首次运行生成 500 条模拟房价样本到 `data/housing.csv`。每行含面积（平方米）、楼龄（年）、房间数、距地铁距离（公里）和房价（万元）。房价由固定公式加随机噪声生成，适合验证训练流程。后续运行复用已有 CSV。
-2. 固定随机种子 42，打乱后划分 350 条训练样本、75 条验证样本和 75 条测试样本。输入和目标都使用训练集的均值和标准差做标准化。推理时将输出还原为万元。
-3. 使用 4 → 32 → 16 → 1 的全连接网络，共 705 个可训练参数。隐藏层使用 ReLU，使用 Adam、学习率 0.001、批大小 32、MSE 损失训练 150 轮。
-4. 每轮结束时分别计算完整训练集和验证集的 MSE。根据验证 MSE 选择最佳权重，恢复该权重后计算测试集平均绝对误差（MAE）。
-
-## 首次实测结果
-
-| 项目 | 结果 |
-|---|---:|
-| 最佳轮次 | 56 / 150 |
-| 最佳验证 MSE（标准化房价） | 0.011288 |
-| 测试 MAE | 7.0469 万元 |
-| 始终预测训练集均价的测试 MAE | 77.7366 万元 |
-
-以 115 平方米、楼龄 6 年、3 个房间、距地铁 0.5 公里的模拟房源为例，训练进程中预测为 377.95892334 万元。在新进程中从磁盘加载模型后得到相同结果（核对容差 0.00001 万元）。以上指标只反映模拟数据上的效果。
-
-## 命令行训练产物
-
-| 路径 | 用途 |
-|---|---|
-| `train.py` | 数据准备、动态构建网络、训练和独立推理入口 |
-| `runs/housing/model.pt` | 最佳权重、网络层宽、字段顺序、标准化参数及最佳轮次 |
-| `runs/housing/history.csv` | 每轮的 epoch、train_mse、val_mse，可用于绘制两条 Loss 曲线 |
-| `runs/housing/test_predictions.csv` | 测试样本的原数据行索引（从 0 开始）、真实房价与预测房价 |
-| `runs/housing/metrics.json` | 数据集划分数量、指标和重载验证用的参考预测 |
-
-命令行再次训练会更新同一输出目录。网页训练的指标、曲线和预测保存在当前浏览器会话中，刷新后需重新配置。
-## 第五步：评估和预测
-
-完成第四步「模型训练」后，点击「进入评估和预测」。平台在同一训练集上拟合线性回归、KNN、决策树和随机森林，并在与 MLP 相同的测试集上展示 R²、RMSE、MAE、训练耗时及实际值与预测值散点图。测试目标为常数时 R² 留空。
-
-在第五步输入名称并保存当前 MLP。回到网络配置或模型训练，调整参数并重新训练，再保存为另一个名称，即可横向比较。点击已保存的模型名称可查看特征、目标、网络结构、超参数、最佳轮次和划分信息。权重、标准化参数和配置写入本机 runs/experiments.sqlite3，重启后仍保留。重新使用相同文件内容、字段及划分完成训练并进入第五步，即可调出对应记录。
-
-在交互式预测区输入一条样本的原始特征值，点击「计算预测」，各模型将并排给出原始目标单位的输出。
+| Path | Contents |
+| --- | --- |
+| `frontend/` | Vue source and build configuration |
+| `src/ai_system/` | Local server, training, evaluation, and packaged assets |
+| `tests/` | Workflow tests |
