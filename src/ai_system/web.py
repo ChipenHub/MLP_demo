@@ -1,134 +1,28 @@
-import math
-import sqlite3
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from collections import OrderedDict
 from pathlib import Path
 from secrets import token_hex
 from threading import Lock
 
 import numpy as np
 import torch
-from flask import Flask, abort, request, session
-from waitress import serve
+from flask import Flask, abort, request
+from waitress import create_server
 from werkzeug.exceptions import HTTPException
 
-from .data import DEMO_FILE, Dataset, Source
-from .evaluation import baselines, compare, predict_sample, save_model, saved_models
-from .training import Split, fit
+from .data import BUILT_INS, Dataset, Source, built_in
+from .evaluation import baselines, compare, predict_sample
+from .runs import RunManager, unpack
+from .training import ACTIVATIONS, RunConfig
 
 MB = 1024 ** 2
-CURRENT = "Current MLP"
+FLOAT_LIMIT = float(np.finfo(np.float32).max)
 
 
-class TrainingRun:
-    def __init__(self, pool, data, split, widths, epochs, rate):
-        self.epochs = epochs
-        self.rate = rate
-        self.history = []
-        self.lock = Lock()
-        self.future = pool.submit(fit, data, split, widths, epochs, rate, self.record_epoch)
-
-    def record_epoch(self, row):
-        with self.lock:
-            self.history.append(row)
-
-    @property
-    def running(self):
-        return not self.future.done()
-
-    def result(self):
-        if self.running or self.future.exception() is not None:
-            return None
-        return self.future.result()
-
-    def view(self):
-        running = self.running
-        result = self.result() if not running else None
-        error = None
-        if not running and result is None:
-            exc = self.future.exception()
-            error = str(exc) if isinstance(exc, ValueError) else "Training failed."
-        with self.lock:
-            history = list(self.history)
-        return dict(epochs=self.epochs, rate=self.rate, history=history, running=running,
-                    error=error, best=result["state"]["epoch"] if result else None,
-                    mae=result["mae"] if result else None)
-
-
-@dataclass
-class Workspace:
-    source: Source | None = None
-    data: Dataset | None = None
-    split: Split | None = None
-    hidden: list[int] | None = None
-    run: TrainingRun | None = None
-    classic: dict | None = None
-    evaluation: tuple | None = None
-    lock: Lock = field(default_factory=Lock)
-
-    @property
-    def unlocked(self):
-        if self.run and self.run.result():
-            return 4
-        if self.hidden is not None:
-            return 3
-        if self.split is not None:
-            return 2
-        return 1 if self.data is not None else 0
-
-    def view(self):
-        return dict(unlocked=self.unlocked, source=source_view(self.source),
-                    selection=selection_view(self.data), split=split_view(self.split),
-                    hidden=self.hidden, run=self.run.view() if self.run else None)
-
-    def replace_source(self, source):
-        self.source = source
-        self.data = None
-        self.set_split(None)
-
-    def set_data(self, data):
-        if self.data is None or self.data.signature != data.signature:
-            self.set_split(None)
-        self.data = data
-
-    def set_split(self, split):
-        self.split = split
-        self.hidden = self.run = self.classic = self.evaluation = None
-
-    def set_hidden(self, hidden):
-        if hidden != self.hidden:
-            self.hidden = hidden
-            self.run = self.evaluation = None
-
-
-def source_view(source):
-    if source is None:
-        return None
-    table = source.table
-    target = "price_wan" if "price_wan" in table.columns else table.columns[-1]
-    preview = table.head(8).replace([np.inf, -np.inf], np.nan)
-    preview = preview.astype(object).where(preview.notna(), None)
-    return dict(name=source.name, columns=table.columns.tolist(), rows=len(table),
-                target=target, preview=preview.values.tolist())
-
-
-def selection_view(data):
-    if data is None:
-        return None
-    return dict(target=data.target, features=data.features, rows=len(data.rows), dropped=data.dropped)
-
-
-def split_view(split):
-    if split is None:
-        return None
-    return dict(train=split.train_pct, validation=split.val_pct, seed=split.seed, counts=split.counts)
-
-
-def json_body():
-    body = request.get_json()
-    if not isinstance(body, dict):
+def body():
+    data = request.get_json()
+    if not isinstance(data, dict):
         abort(400, "Invalid request.")
-    return body
+    return data
 
 
 def integer(value, low, high, label):
@@ -137,76 +31,97 @@ def integer(value, low, high, label):
     return value
 
 
-def data_action(workspace):
-    if workspace.source is None:
-        raise ValueError("Upload a CSV file first.")
-    body = json_body()
-    target, features = body.get("target"), body.get("features")
+def parse_config(form):
+    activation, rate, hidden = form.get("activation"), form.get("rate"), form.get("hidden")
+    if not isinstance(activation, str) or activation not in ACTIVATIONS:
+        raise ValueError("Select an activation function.")
+    if type(rate) not in (float, int) or not 0.00001 <= rate <= 0.1:
+        raise ValueError("Learning rate must be from 0.00001 to 0.1.")
+    if not isinstance(hidden, list) or not 1 <= len(hidden) <= 8:
+        raise ValueError("Use one to eight hidden layers.")
+    return RunConfig(integer(form.get("train"), 1, 98, "Training percentage"),
+                     integer(form.get("validation"), 1, 98, "Validation percentage"),
+                     integer(form.get("seed"), 0, 2147483647, "Random seed"),
+                     [integer(n, 1, 256, "Layer width") for n in hidden], activation,
+                     integer(form.get("epochs"), 1, 1000, "Epochs"), rate)
+
+
+def selection(source, form):
+    target, features = form.get("target"), form.get("features")
     if not isinstance(target, str) or not isinstance(features, list) or not all(isinstance(f, str) for f in features):
         raise ValueError("Select a target and input columns.")
-    data = Dataset.select(workspace.source, target, features)
-    summary = selection_view(data)
-    if not body.get("confirm") and not body.get("preset"):
-        return {"selection": summary}
-    if not data.features or len(data.rows) < 3:
-        return dict(error="Select input columns with at least three valid rows.", selection=summary), 400
-    if data.dropped and body.get("drop") is not True:
-        return dict(error="Confirm removal of invalid rows.", selection=summary), 400
-    if body.get("preset"):
-        split = Split.create(len(data.rows), 70, 15, 42)
-        workspace.set_data(data)
-        if not workspace.split or split_view(split) != split_view(workspace.split):
-            workspace.set_split(split)
-        workspace.set_hidden([32, 16])
-    else:
-        workspace.set_data(data)
-    return workspace.view()
+    data = Dataset.select(source, target, features)
+    summary = dict(rows=len(data.rows), dropped=data.dropped)
+    if not features or len(data.rows) < 3:
+        return data, summary, "Select input columns with at least three valid rows."
+    if data.dropped and form.get("drop") is not True:
+        return data, summary, "Confirm removal of invalid rows."
+    return data, summary, None
 
 
-def evaluation_data(workspace, database):
-    data, split = workspace.data, workspace.split
-    if workspace.classic is None:
-        workspace.classic = baselines(data, split)
-    if workspace.evaluation is None:
-        saved = saved_models(database, data.scope(split))
-        networks = {CURRENT: workspace.run.result(), **saved}
-        test = data.values[split.ids[2].numpy()]
-        scores, outputs = compare(test, networks, workspace.classic)
-        workspace.evaluation = networks, scores, outputs
-    return workspace.evaluation
+def source_view(source, target):
+    table = source.table
+    preview = table.head(8).replace([np.inf, -np.inf], np.nan)
+    preview = preview.astype(object).where(preview.notna(), None)
+    return dict(name=source.name, columns=table.columns.tolist(), rows=len(table),
+                target=target, preview=preview.values.tolist())
 
 
-def evaluation_view(workspace, database):
-    data, split = workspace.data, workspace.split
-    networks, scores, outputs = evaluation_data(workspace, database)
-    model = request.args.get("model", CURRENT)
-    if model not in outputs:
-        model = CURRENT
+def evaluation_view(run_id, data, split, networks, classic, names):
     train, _, test = (part.numpy() for part in split.ids)
     actual = data.values[test, -1]
+    scores, outputs = compare(data.values[test], networks, classic)
+    model = request.args.get("model", run_id)
+    if model not in outputs:
+        model = run_id
     predicted = outputs[model][0]
     count = len(test)
+    size = 25 if request.args.get("expanded") == "1" else 10
+    pages = (count + size - 1) // size
+    page = min(pages, max(1, request.args.get("page", 1, type=int))) if size == 25 else 1
+    start, stop = (page - 1) * size, min(page * size, count)
     samples = np.linspace(0, count - 1, min(count, 600), dtype=int)
-    plot = [[float(actual[i]), float(predicted[i])] for i in samples]
-    pages = (count + 24) // 25
-    page = min(pages, max(1, request.args.get("page", 1, type=int)))
-    start, stop = (page - 1) * 25, min(page * 25, count)
     rows = [[int(data.rows[test[i]]), float(actual[i]), float(predicted[i])] for i in range(start, stop)]
-    configs = {name: record["config"] for name, record in networks.items()}
-    return dict(scores=scores, models=list(outputs), model=model, configs=configs,
-                plot=plot, rows=rows, page=page, pages=pages,
+    return dict(scores=[[names.get(key, key), *metrics] for key, *metrics in scores],
+                models=[[key, names.get(key, key)] for key in outputs], model=model,
+                plot=[[float(actual[i]), float(predicted[i])] for i in samples], rows=rows,
+                page=page, pages=pages, count=count, target=data.target, features=data.features,
                 defaults=np.median(data.values[train, :-1].astype(float), axis=0).tolist())
 
 
-def create_app(database=Path("runs/experiments.sqlite3")):
+def create_app(database=Path("runs/workbench.sqlite3")):
     app = Flask(__name__, static_url_path="/assets")
-    app.config.update(SECRET_KEY=token_hex(32), SESSION_COOKIE_SAMESITE="Strict",
-                      TRUSTED_HOSTS=["127.0.0.1", "localhost"], MAX_CONTENT_LENGTH=16 * MB + 65536)
-    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cpu-training")
-    app.extensions["training_pool"] = pool
-    browsers = {}
-    browsers_lock = Lock()
-    demo = Source.read(DEMO_FILE.name, DEMO_FILE.read_bytes())
+    app.config.update(TRUSTED_HOSTS=["127.0.0.1", "localhost"], MAX_CONTENT_LENGTH=16 * MB + 65536)
+    drafts, classic_cache = OrderedDict(), OrderedDict()
+    drafts_lock, classic_lock = Lock(), Lock()
+
+    def manager():
+        return app.extensions["run_manager"]
+
+    def draft(form):
+        key = form.get("source")
+        if not isinstance(key, str):
+            abort(400, "Select a dataset first.")
+        with drafts_lock:
+            if key not in drafts:
+                abort(409, "Select the dataset again.")
+            drafts.move_to_end(key)
+            return drafts[key]
+
+    def classic_models(scope, data, split):
+        with classic_lock:
+            if scope not in classic_cache:
+                classic_cache[scope] = baselines(data, split)
+                if len(classic_cache) > 4:
+                    classic_cache.popitem(last=False)
+            else:
+                classic_cache.move_to_end(scope)
+            return classic_cache[scope]
+
+    @app.before_request
+    def same_origin_write():
+        if request.method == "POST" and request.headers.get("X-Workbench") != "1":
+            abort(403)
 
     @app.errorhandler(HTTPException)
     def http_error(error):
@@ -228,93 +143,109 @@ def create_app(database=Path("runs/experiments.sqlite3")):
     def index():
         return app.send_static_file("index.html")
 
-    @app.get("/api/<mode>", defaults={"action": "state"})
-    @app.route("/api/<mode>/<action>", methods=["GET", "POST"])
-    def workspace_api(mode, action):
-        if mode not in ("demo", "csv"):
+    @app.get("/api/options")
+    def options():
+        return dict(datasets=[[key, item[0]] for key, item in BUILT_INS.items()], activations=list(ACTIVATIONS))
+
+    @app.post("/api/dataset")
+    def dataset():
+        key = request.form.get("dataset")
+        if key in BUILT_INS:
+            source, target = built_in(key)
+        else:
+            upload = request.files.get("file")
+            if not upload or not upload.filename.lower().endswith(".csv"):
+                raise ValueError("Select a CSV file.")
+            blob = upload.stream.read(16 * MB + 1)
+            if len(blob) > 16 * MB:
+                abort(413, "Maximum CSV size is 16 MiB.")
+            source = Source.read(upload.filename, blob)
+            target = source.table.columns[-1]
+        token = token_hex(16)
+        with drafts_lock:
+            drafts[token] = source
+            if len(drafts) > 8:
+                drafts.popitem(last=False)
+        return dict(source=token, **source_view(source, target))
+
+    @app.post("/api/dataset/selection")
+    def select_fields():
+        form = body()
+        _, summary, error = selection(draft(form), form)
+        return (dict(**summary, error=error), 400) if error else summary
+
+    @app.get("/api/models")
+    def list_models():
+        return manager().list()
+
+    @app.post("/api/models")
+    def submit_model():
+        form = body()
+        data, summary, error = selection(draft(form), form)
+        if error:
+            return dict(**summary, error=error), 400
+        config = parse_config(form)
+        return {"id": manager().submit(data, config)}, 201
+
+    @app.get("/api/models/<run_id>")
+    def model_details(run_id):
+        try:
+            return manager().details(run_id)
+        except KeyError:
+            abort(404, "Model not found.")
+
+    @app.post("/api/models/<run_id>/<action>")
+    def model_action(run_id, action):
+        if action not in ("rename", "pause", "resume", "delete"):
             abort(404)
-        if request.method == "POST" and request.headers.get("X-Workbench") != "1":
-            abort(403)
-        if "browser" not in session:
-            session["browser"] = token_hex(16)
-        with browsers_lock:
-            browser = browsers.setdefault(session["browser"], {})
-            workspace = browser.get(mode)
-            if workspace is None:
-                workspace = browser[mode] = Workspace(source=demo if mode == "demo" else None)
-        with workspace.lock:
-            if request.method == "GET":
-                if action == "state":
-                    return workspace.view()
-                if action == "train" and workspace.run:
-                    return workspace.run.view()
-                if action == "evaluation" and workspace.unlocked == 4:
-                    return evaluation_view(workspace, database)
-                abort(404)
+        name = body().get("name") if action == "rename" else None
+        if action == "rename":
+            if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80:
+                raise ValueError("Enter a model name from 1 to 80 characters.")
+            name = name.strip()
+        try:
+            manager().change(run_id, action, name)
+        except KeyError:
+            abort(404, "Model not found.")
+        return {}, 200
 
-            if workspace.run and workspace.run.running:
-                abort(409, "Training is in progress.")
-            if action == "upload" and mode == "csv":
-                upload = request.files.get("file")
-                if not upload or not upload.filename.lower().endswith(".csv"):
-                    raise ValueError("Select a CSV file.")
-                blob = upload.stream.read(16 * MB + 1)
-                if len(blob) > 16 * MB:
-                    abort(413, "Maximum CSV size is 16 MiB.")
-                workspace.replace_source(Source.read(upload.filename, blob))
-            elif action == "data":
-                return data_action(workspace)
-            elif action == "split" and workspace.unlocked >= 1:
-                body = json_body()
-                train = integer(body.get("train"), 1, 98, "Training percentage")
-                val = integer(body.get("validation"), 1, 98, "Validation percentage")
-                seed = integer(body.get("seed"), 0, 2147483647, "Random seed")
-                split = Split.create(len(workspace.data.rows), train, val, seed)
-                if not body.get("confirm"):
-                    return {"split": split_view(split)}
-                if not workspace.split or split_view(split) != split_view(workspace.split):
-                    workspace.set_split(split)
-            elif action == "network" and workspace.unlocked >= 2:
-                hidden = json_body().get("hidden")
-                if not isinstance(hidden, list) or not 1 <= len(hidden) <= 8:
-                    raise ValueError("Use one to eight hidden layers.")
-                workspace.set_hidden([integer(n, 1, 256, "Layer width") for n in hidden])
-            elif action == "train" and workspace.unlocked >= 3:
-                body = json_body()
-                epochs = integer(body.get("epochs"), 1, 1000, "Epochs")
-                rate = body.get("rate")
-                if type(rate) not in (float, int) or not 0.00001 <= rate <= 0.1:
-                    raise ValueError("Learning rate must be from 0.00001 to 0.1.")
-                widths = [len(workspace.data.features), *workspace.hidden, 1]
-                workspace.evaluation = None
-                workspace.run = TrainingRun(pool, workspace.data, workspace.split, widths, epochs, rate)
-                return workspace.run.view()
-            elif action == "save" and workspace.unlocked == 4:
-                name = json_body().get("name")
-                if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80:
-                    raise ValueError("Enter a model name from 1 to 80 characters.")
-                try:
-                    save_model(database, workspace.data.scope(workspace.split), name.strip(), workspace.run.result())
-                except sqlite3.IntegrityError:
-                    abort(409, "A model with that name already exists for this dataset and split.")
-                workspace.evaluation = None
-                return {"model": f"Saved MLP: {name.strip()}"}
-            elif action == "predict" and workspace.unlocked == 4:
-                values = json_body().get("values")
-                if (not isinstance(values, list) or len(values) != len(workspace.data.features)
-                        or any(type(v) not in (int, float) or not math.isfinite(v) for v in values)):
-                    raise ValueError("Enter a finite number for every feature.")
-                networks, _, _ = evaluation_data(workspace, database)
-                return {"predictions": predict_sample(values, networks, workspace.classic)}
-            else:
-                abort(404)
-            return workspace.view()
+    @app.get("/api/models/<run_id>/evaluation")
+    @app.post("/api/models/<run_id>/predict")
+    def model_evaluation(run_id):
+        try:
+            data, config, scope, related = manager().evaluation_inputs(run_id)
+        except KeyError:
+            abort(404, "Model not found.")
+        split = config.split(data)
+        networks = {row["id"]: unpack(row["result"]) for row in related}
+        names = {row["id"]: f"MLP: {row['name']}" for row in related}
+        classic = classic_models(scope, data, split)
+        if request.method == "GET":
+            return evaluation_view(run_id, data, split, networks, classic, names)
+        values = body().get("values")
+        if (not isinstance(values, list) or len(values) != len(data.features)
+                or any(type(v) not in (int, float) or not -FLOAT_LIMIT <= v <= FLOAT_LIMIT for v in values)):
+            raise ValueError("Enter a finite number for every feature.")
+        return {"predictions": [(names.get(key, key), value)
+                                for key, value in predict_sample(values, networks, classic)]}
 
+    def start_manager():
+        if "run_manager" not in app.extensions:
+            app.extensions["run_manager"] = RunManager(database)
+        return manager()
+
+    app.extensions["start_manager"] = start_manager
     return app
 
 
 def main():
     torch.set_num_threads(1)
     app = create_app()
-    print("http://127.0.0.1:8502", flush=True)
-    serve(app, listen="127.0.0.1:8502", max_request_body_size=app.config["MAX_CONTENT_LENGTH"])
+    server = create_server(app, listen="127.0.0.1:8502", max_request_body_size=app.config["MAX_CONTENT_LENGTH"])
+    manager = app.extensions["start_manager"]()
+    try:
+        print("http://127.0.0.1:8502", flush=True)
+        server.run()
+    finally:
+        manager.close()
+        server.close()

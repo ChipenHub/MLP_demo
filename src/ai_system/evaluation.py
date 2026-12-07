@@ -1,10 +1,7 @@
-import sqlite3
-from contextlib import closing
-from io import BytesIO
 from time import perf_counter
 
 import numpy as np
-import torch
+from sklearn.dummy import DummyRegressor
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.linear_model import LinearRegression
 from sklearn.neighbors import KNeighborsRegressor
@@ -15,28 +12,11 @@ from sklearn.tree import DecisionTreeRegressor
 from .training import infer
 
 
-def save_model(path, scope, name, record):
-    payload = BytesIO()
-    torch.save(record, payload)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path)) as db, db:
-        db.execute("CREATE TABLE IF NOT EXISTS models (scope TEXT, name TEXT, payload BLOB, PRIMARY KEY(scope, name))")
-        db.execute("INSERT INTO models VALUES (?, ?, ?)", (scope, name, payload.getvalue()))
-
-
-def saved_models(path, scope):
-    if not path.exists():
-        return {}
-    with closing(sqlite3.connect(path)) as db:
-        rows = db.execute("SELECT name, payload FROM models WHERE scope = ? ORDER BY name", (scope,))
-        return {f"Saved MLP: {name}": torch.load(BytesIO(payload), weights_only=True, map_location="cpu")
-                for name, payload in rows}
-
-
 def baselines(data, split):
     train, _, test = (part.numpy() for part in split.ids)
     x, y = data.values[:, :-1].astype(float), data.values[:, -1].astype(float)
     estimators = {
+        "Mean baseline": DummyRegressor(strategy="mean"),
         "Linear regression": LinearRegression(),
         "KNN": KNeighborsRegressor(n_neighbors=min(5, len(train))),
         "Decision tree": DecisionTreeRegressor(random_state=split.seed),

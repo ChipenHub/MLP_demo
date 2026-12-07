@@ -9,6 +9,22 @@ from torch import nn
 BATCH_SIZE = 32
 CPU = torch.device("cpu")
 _INIT_LOCK = Lock()
+ACTIVATIONS = {"ReLU": nn.ReLU, "Leaky ReLU": nn.LeakyReLU, "Tanh": nn.Tanh,
+               "Sigmoid": nn.Sigmoid, "GELU": nn.GELU}
+
+
+@dataclass(frozen=True)
+class RunConfig:
+    train: int
+    validation: int
+    seed: int
+    hidden: list[int]
+    activation: str
+    epochs: int
+    rate: float
+
+    def split(self, data):
+        return Split.create(len(data.rows), self.train, self.validation, self.seed)
 
 
 @dataclass(frozen=True)
@@ -34,16 +50,12 @@ class Split:
         return cls(train_pct, val_pct, seed, ids)
 
 
-def parameter_count(widths):
-    return sum((inputs + 1) * outputs for inputs, outputs in zip(widths, widths[1:]))
-
-
-def build_model(widths, device=CPU):
+def build_model(widths, activation, device=CPU):
     layers = []
     for index, (inputs, outputs) in enumerate(zip(widths, widths[1:])):
         layers.append(nn.Linear(inputs, outputs, device=device))
         if index < len(widths) - 2:
-            layers.append(nn.ReLU())
+            layers.append(ACTIVATIONS[activation]())
     return nn.Sequential(*layers)
 
 
@@ -54,8 +66,10 @@ def predict(model, state, raw):
         return result * state["y_scale"] + state["y_mean"]
 
 
-def fit(data, split, widths, epochs, lr, progress):
+def fit(data, config, progress, checkpoint=None):
     started = perf_counter()
+    split = config.split(data)
+    widths = [len(data.features), *config.hidden, 1]
     values = torch.as_tensor(data.values, dtype=torch.float32, device=CPU)
     raw, target = values[:, :-1], values[:, -1:]
     train_ids, val_ids, test_ids = split.ids
@@ -65,16 +79,30 @@ def fit(data, split, widths, epochs, lr, progress):
     y_mean = target[train_ids].mean(0)
     y_scale = target[train_ids].std(0, unbiased=False).clamp_min(1e-8)
     x, y = (raw - x_mean) / x_scale, (target - y_mean) / y_scale
-    state = dict(widths=list(widths), x_mean=x_mean, x_scale=x_scale, y_mean=y_mean, y_scale=y_scale)
+    state = dict(widths=widths, activation=config.activation, x_mean=x_mean, x_scale=x_scale,
+                 y_mean=y_mean, y_scale=y_scale)
     generator = torch.Generator(device=CPU)
     with _INIT_LOCK, torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(split.seed)
-        model = build_model(widths)
+        model = build_model(widths, config.activation)
         generator.set_state(torch.random.get_rng_state())
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    optimizer = torch.optim.Adam(model.parameters(), lr=config.rate)
     mse = nn.MSELoss()
-    best = float("inf")
-    for epoch in range(1, epochs + 1):
+    history, best, elapsed = [], float("inf"), 0.0
+    if checkpoint:
+        model.load_state_dict(checkpoint["model"])
+        optimizer.load_state_dict(checkpoint["optimizer"])
+        generator.set_state(checkpoint["rng"])
+        state.update(checkpoint["best"])
+        history, elapsed = checkpoint["history"], checkpoint["seconds"]
+        best = history[state["epoch"] - 1][2]
+
+    def snapshot():
+        return dict(model=model.state_dict(), optimizer=optimizer.state_dict(), rng=generator.get_state(),
+                    best=dict(epoch=state["epoch"], weights=state["weights"]), history=history,
+                    seconds=elapsed + perf_counter() - started)
+
+    for epoch in range(len(history) + 1, config.epochs + 1):
         model.train()
         order = torch.randperm(len(train_ids), generator=generator, device=CPU)
         for ids in train_ids[order].split(BATCH_SIZE):
@@ -90,27 +118,21 @@ def fit(data, split, widths, epochs, lr, progress):
         if val_loss < best:
             best = val_loss
             state.update(epoch=epoch, weights={k: v.clone() for k, v in model.state_dict().items()})
-        progress((epoch, train_loss, val_loss))
+        history.append((epoch, train_loss, val_loss))
+        progress(history, snapshot)
     model.load_state_dict(state["weights"])
     truth = target[test_ids].double()
     prediction = predict(model, state, raw[test_ids]).double()
     if not prediction.isfinite().all():
         raise ValueError("Test predictions are not finite.")
-    config = {
-        "Dataset": data.source.name, "Features": data.features, "Target": data.target,
-        "Split (%)": [split.train_pct, split.val_pct, 100 - split.train_pct - split.val_pct],
-        "Rows per split": list(split.counts), "Random seed": split.seed,
-        "Layer widths": list(widths), "Activation": "ReLU", "Optimizer": "Adam",
-        "Batch size": BATCH_SIZE, "Learning rate": lr, "Epochs": epochs, "Best epoch": state["epoch"],
-    }
-    return dict(state=state, config=config, seconds=perf_counter() - started,
+    return dict(state=state, history=history, seconds=elapsed + perf_counter() - started,
                 mae=(truth - prediction).abs().mean().item())
 
 
 def infer(record, values):
     state = record["state"]
     # Populate the model directly from the CPU weights without random initialization.
-    model = build_model(state["widths"], device="meta")
+    model = build_model(state["widths"], state["activation"], device="meta")
     model.load_state_dict(state["weights"], assign=True)
     raw = torch.as_tensor(values, dtype=torch.float32, device=CPU)
     return predict(model, state, raw).flatten().numpy()

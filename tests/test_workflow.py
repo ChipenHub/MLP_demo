@@ -1,17 +1,23 @@
 import re
-import sqlite3
 import unittest
-from contextlib import closing
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import monotonic, sleep
+from unittest.mock import patch
 
+import numpy as np
 import torch
 
-from ai_system.evaluation import saved_models
-from ai_system.training import infer
+from ai_system.data import BUILT_INS, Dataset, built_in
+from ai_system.evaluation import baselines, compare
+from ai_system.runs import RunManager, unpack
+from ai_system.training import ACTIVATIONS, RunConfig, fit, infer
 from ai_system.web import create_app
+
+CONFIG = dict(train=70, validation=15, seed=42, hidden=[32, 16], activation="ReLU", epochs=12, rate=0.001)
+HEADERS = {"X-Workbench": "1"}
 
 
 class WorkflowTest(unittest.TestCase):
@@ -22,87 +28,179 @@ class WorkflowTest(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.database = Path(temp.name) / "experiments.sqlite3"
-        self.app = create_app(self.database)
+        self.app = create_app(Path(temp.name) / "runs.sqlite3")
         self.app.testing = True
-        self.addCleanup(self.app.extensions["training_pool"].shutdown)
+        self.manager = self.app.extensions["start_manager"]()
+        self.addCleanup(self.shutdown)
         self.client = self.app.test_client()
 
-    def post(self, route, body, status=200, mode="demo"):
-        response = self.client.post(f"/api/{mode}/{route}", json=body, headers={"X-Workbench": "1"})
+    def shutdown(self):
+        self.manager.close()
+
+    def post(self, route, data, status=200, form=False):
+        kwargs = {"data" if form else "json": data}
+        response = self.client.post(f"/api/{route}", headers=HEADERS, **kwargs)
         self.assertEqual(response.status_code, status, response.get_data(as_text=True))
         return response.json
 
-    def preset(self):
-        return self.post("data", {"target": "price_wan", "features": ["area_m2", "age_years", "rooms", "metro_km"], "preset": True})
+    def source(self, key="housing"):
+        data = self.post("dataset", {"dataset": key}, form=True)
+        return dict(source=data["source"], target=data["target"], features=[f for f in data["columns"] if f != data["target"]])
 
-    def train(self, epochs=4):
-        run = self.post("train", {"epochs": epochs, "rate": 0.001})
-        deadline = monotonic() + 10
-        while run["running"] and monotonic() < deadline:
-            sleep(0.02)
-            run = self.client.get("/api/demo/train").json
-        self.assertFalse(run["running"])
-        self.assertIsNone(run["error"])
-        self.assertEqual(len(run["history"]), epochs)
-        self.assertEqual(run["best"], min(run["history"], key=lambda row: row[2])[0])
-        return run
+    def train(self, **config):
+        return self.post("models", {**self.source(), **CONFIG, **config}, 201)["id"]
 
-    def test_assets(self):
-        response = self.client.get("/")
-        self.assertEqual(response.status_code, 200)
-        html = response.get_data(as_text=True)
+    def status(self, identifier, expected, timeout=10):
+        deadline = monotonic() + timeout
+        while True:
+            item = self.client.get(f"/api/models/{identifier}").json
+            if item["status"] == expected:
+                return item
+            if item["status"] == "Failed" or monotonic() >= deadline:
+                self.fail(f"Expected {expected}, found {item['status']}: {item['error']}")
+            sleep(0.015)
+
+    def test_assets_and_available_datasets(self):
+        with self.client.get("/") as response:
+            self.assertEqual(response.status_code, 200)
+            html = response.get_data(as_text=True)
         self.assertIn('lang="en"', html)
         assets = re.findall(r'"(/assets/[^" ]+\.(?:js|css))"', html)
         self.assertEqual(len(assets), 2)
         for url in assets:
             with self.client.get(url) as asset:
                 self.assertEqual(asset.status_code, 200)
-        response.close()
+        options = self.client.get("/api/options").json
+        self.assertEqual(len(options["datasets"]), 3)
+        self.assertEqual(options["activations"], list(ACTIVATIONS))
+        for key in BUILT_INS:
+            self.assertTrue(self.source(key)["features"])
 
-    def test_demo_training_evaluation_and_saved_cpu_model(self):
-        self.assertEqual(self.client.get("/api/demo").json["unlocked"], 0)
-        self.assertEqual(self.client.get("/api/demo/evaluation").status_code, 404)
-        config = self.preset()
-        self.assertEqual(config["split"]["counts"], [350, 75, 75])
-        self.assertEqual(config["hidden"], [32, 16])
-        self.assertEqual(config["unlocked"], 3)
-        first = self.train()
-        self.assertEqual(first["history"], self.train()["history"])
-        result = self.client.get("/api/demo/evaluation").json
-        self.assertEqual(len(result["models"]), 5)
-        mlp = next(row for row in result["scores"] if row[0] == "Current MLP")
-        self.assertAlmostEqual(mlp[3], first["mae"])
-        self.assertEqual(len(result["rows"]), 25)
-        self.assertEqual(result["pages"], 3)
-        self.post("save", {"name": "Demo"})
-        self.post("save", {"name": "Demo"}, status=409)
-        saved = self.client.get("/api/demo/evaluation?model=Saved+MLP%3A+Demo&page=3").json
-        self.assertEqual(saved["model"], "Saved MLP: Demo")
-        self.assertEqual(saved["page"], 3)
-        outputs = dict(self.post("predict", {"values": saved["defaults"]})["predictions"])
-        self.assertEqual(outputs["Current MLP"], outputs["Saved MLP: Demo"])
-        with closing(sqlite3.connect(self.database)) as db:
-            scope = db.execute("SELECT scope FROM models").fetchone()[0]
-        state = saved_models(self.database, scope)["Saved MLP: Demo"]["state"]
-        self.assertTrue(all(tensor.device.type == "cpu" for tensor in state["weights"].values()))
-        self.assertEqual(infer({"state": state}, [saved["defaults"]])[0], outputs["Saved MLP: Demo"])
-        self.assertEqual(self.post("network", {"hidden": [32, 16]})["unlocked"], 4)
-        self.assertEqual(self.post("network", {"hidden": [8]})["unlocked"], 3)
-        self.assertEqual(self.client.get("/api/demo/evaluation").status_code, 404)
+    def test_model_management_evaluation_and_pagination(self):
+        one, two = self.train(), self.train(activation="Tanh")
+        self.assertRegex(one, r"^[0-9a-f]{16}$")
+        self.assertNotEqual(one, two)
+        completed = self.status(one, "Completed")
+        self.status(two, "Completed")
+        self.assertEqual(completed["name"], one)
+        self.assertEqual(completed["best"], min(completed["history"], key=lambda row: row[2])[0])
+        self.post(f"models/{one}/rename", {"name": "Housing run"})
+        self.post(f"models/{two}/rename", {"name": "housing RUN"}, 400)
+        result = self.client.get(f"/api/models/{one}/evaluation").json
+        self.assertEqual(len(result["models"]), 7)
+        self.assertEqual(len(result["rows"]), 10)
+        self.assertEqual(result["count"], 75)
+        expanded = self.client.get(f"/api/models/{one}/evaluation?expanded=1&page=2&model={two}").json
+        self.assertEqual(len(expanded["rows"]), 25)
+        self.assertEqual(expanded["page"], 2)
+        self.assertEqual(expanded["pages"], 3)
+        self.assertEqual(expanded["model"], two)
+        _, _, _, records = self.manager.evaluation_inputs(one)
+        record = unpack(next(row["result"] for row in records if row["id"] == one))
+        self.assertTrue(all(tensor.device.type == "cpu" for tensor in record["state"]["weights"].values()))
+        prediction = dict(self.post(f"models/{one}/predict", {"values": result["defaults"]})["predictions"])
+        self.assertAlmostEqual(prediction["MLP: Housing run"], infer(record, [result["defaults"]])[0])
+        self.post(f"models/{one}/delete", {})
+        self.assertEqual(self.client.get(f"/api/models/{one}").status_code, 404)
+        self.assertEqual(len(self.client.get("/api/models").json), 1)
 
-    def test_csv_cleaning_and_workspace_isolation(self):
-        self.preset()
-        response = self.client.post("/api/csv/upload", headers={"X-Workbench": "1"}, data={
-            "file": (BytesIO(b"x,y\n1,2\n2,4\n3,6\n4,8\n5,10\n6,12\ninf,14\n"), "sample.csv"),
-        })
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json["source"]["preview"][-1], [None, 14])
-        body = {"target": "y", "features": ["x"], "confirm": True}
-        self.assertEqual(self.post("data", body, 400, "csv")["selection"]["dropped"], 1)
-        self.assertEqual(self.post("data", {**body, "drop": True}, mode="csv")["unlocked"], 1)
-        self.post("split", {"train": 98, "validation": 2, "seed": 42}, 400, "csv")
-        self.assertEqual(self.post("split", {"train": 60, "validation": 20, "seed": 7, "confirm": True}, mode="csv")["split"]["counts"], [3, 1, 2])
-        self.assertEqual(self.client.get("/api/demo").json["unlocked"], 3)
-        self.assertEqual(self.app.test_client().get("/api/csv").json["source"], None)
-        self.assertEqual(self.app.test_client().post("/api/demo/data", json={}).status_code, 403)
+    def action_at_first_epoch(self, action):
+        entered, release = Event(), Event()
+        progress = self.manager.progress
+
+        def hold(run_id, history, snapshot):
+            if len(history) == 1:
+                entered.set()
+                release.wait(timeout=5)
+            return progress(run_id, history, snapshot)
+
+        with patch.object(self.manager, "progress", hold):
+            try:
+                identifier = self.train()
+                self.assertTrue(entered.wait(timeout=5))
+                self.post(f"models/{identifier}/{action}", {})
+            finally:
+                release.set()
+        return identifier
+
+    def test_pause_resume_and_restart_exactly_match_with_optimizer_and_rng(self):
+        identifier = self.action_at_first_epoch("pause")
+        paused = self.status(identifier, "Paused")
+        self.assertEqual(paused["epoch"], 1)
+        self.manager.close()
+        self.manager = self.app.extensions["run_manager"] = RunManager(self.manager.path)
+        self.assertEqual(self.status(identifier, "Paused")["history"], paused["history"])
+        self.post(f"models/{identifier}/resume", {})
+        resumed = self.status(identifier, "Completed")
+        baseline = self.status(self.train(), "Completed")
+        self.assertEqual(resumed["history"], baseline["history"])
+        self.assertEqual(resumed["mae"], baseline["mae"])
+        self.assertEqual([event for _, event in resumed["events"]],
+                         ["Completed", "Running", "Queued to resume", "Paused", "Pausing", "Running", "Queued"])
+
+    def test_interrupted_run_recovers_the_last_checkpoint(self):
+        identifier = self.action_at_first_epoch("pause")
+        self.status(identifier, "Paused")
+        self.manager.close()
+        with self.manager.db() as db:
+            db.execute("UPDATE runs SET status = 'Running' WHERE id = ?", (identifier,))
+        self.manager = self.app.extensions["run_manager"] = RunManager(self.manager.path)
+        restored = self.status(identifier, "Paused")
+        self.assertEqual(restored["epoch"], 1)
+        self.assertEqual(restored["events"][0][1], "Interrupted; last checkpoint retained")
+        self.post(f"models/{identifier}/resume", {})
+        self.status(identifier, "Completed")
+
+    def test_delete_running_and_keep_next_job(self):
+        removed = self.action_at_first_epoch("delete")
+        self.status(self.train(), "Completed")
+        self.assertEqual(self.client.get(f"/api/models/{removed}").status_code, 404)
+
+    def test_upload_consent_and_invalid_settings(self):
+        source = self.post("dataset", {"file": (BytesIO(b"x,y\n1,2\n2,4\n3,6\n4,8\n5,10\n6,12\ninf,14\n"), "sample.csv")}, form=True)
+        self.assertEqual(source["preview"][-1], [None, 14])
+        fields = dict(source=source["source"], target="y", features=["x"])
+        self.assertEqual(self.post("dataset/selection", fields, 400)["dropped"], 1)
+        fields["drop"] = True
+        self.assertEqual(self.post("dataset/selection", fields)["rows"], 6)
+        self.post("models", {**fields, **CONFIG, "train": 98, "validation": 2}, 400)
+        self.post("models", {**fields, **CONFIG, "activation": "Softmax"}, 400)
+        self.assertEqual(self.client.post("/api/models", json={}).status_code, 403)
+
+
+class ModelTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        torch.set_num_threads(1)
+
+    def test_all_activations_converge_on_housing(self):
+        source, target = built_in("housing")
+        data = Dataset.select(source, target, list(source.table.columns[:-1]))
+        for activation in ACTIVATIONS:
+            with self.subTest(activation=activation):
+                config = RunConfig(**{**CONFIG, "activation": activation, "epochs": 60})
+                record = fit(data, config, lambda *_: None)
+                history = record["history"]
+                self.assertEqual(record["state"]["activation"], activation)
+                self.assertLess(min(row[2] for row in history), 0.5 * history[0][2])
+                self.assertTrue(np.isfinite(record["mae"]))
+
+    def test_classical_models_and_metrics_on_known_linear_data(self):
+        values = np.arange(100, dtype=np.float32)
+        data = Dataset("linear.csv", "linear", len(values), "y", ["x"],
+                       np.column_stack((values, 2 * values + 3)), np.arange(1, 101))
+        split = RunConfig(**CONFIG).split(data)
+        test = data.values[split.ids[2].numpy()]
+        classic = baselines(data, split)
+        scores, outputs = compare(test, {}, classic)
+        self.assertEqual(len(scores), 5)
+        self.assertAlmostEqual(scores[0][1], 1)
+        self.assertAlmostEqual(scores[0][3], 0)
+        average = data.values[split.ids[0], -1].astype(float).mean()
+        np.testing.assert_allclose(outputs["Mean baseline"][0], average)
+        for values, _ in outputs.values():
+            self.assertTrue(np.isfinite(values).all())
+            self.assertEqual(len(values), len(test))
+        constant = test.copy()
+        constant[:, -1] = 1
+        self.assertTrue(all(row[1] is None for row in compare(constant, {}, classic)[0]))

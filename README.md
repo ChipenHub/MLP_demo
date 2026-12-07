@@ -4,14 +4,16 @@
 uv run ai-system
 ```
 
-Open <http://127.0.0.1:8502>. The Vue interface is served locally. Training and inference run on the CPU.
+Open <http://127.0.0.1:8502>. Training and inference run locally on the CPU.
 
-Use the housing demo or upload a numeric regression CSV (UTF-8 or GB18030, up to 16 MiB). Select input features and one target, confirm the split, configure the MLP, and train. Evaluation compares the MLP with linear regression, KNN, a decision tree, and a random forest on the same test set.
+From **Models**, open **New model**. Upload a numeric regression CSV (UTF-8 or GB18030, up to 16 MiB) or select a built-in dataset. Select input features and one target, then configure the split, hidden layers, activation, and training settings together. The training queue runs one model at a time. You can return to **Models** while it runs.
 
-Saved MLPs are stored in `runs/experiments.sqlite3` and appear in Evaluation for the same data, fields, and split. `data/diabetes_progression.csv` is an additional upload sample.
+Runs, checkpoints, and training records are stored in `runs/workbench.sqlite3`. **Pause** saves progress at an epoch boundary; **Resume** continues with the saved weights, optimizer, and shuffle state. After an unexpected shutdown, interrupted runs are paused at the last checkpoint, which is saved every 10 epochs during training.
+
+**Evaluation** compares completed MLPs trained on the same data, fields, and split against the training mean, linear regression, KNN, a decision tree, and a random forest. Test predictions are shown in the target column's original units.
 
 | Path | Contents |
 | --- | --- |
 | `frontend/` | Vue source and build configuration |
-| `src/ai_system/` | Local server, training, evaluation, and packaged assets |
-| `tests/` | Workflow tests |
+| `src/ai_system/` | Local server, training queue, evaluation, and packaged assets |
+| `tests/` | Training and workflow tests |

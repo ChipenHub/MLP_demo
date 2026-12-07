@@ -7,7 +7,17 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-DEMO_FILE = Path(__file__).with_name("datasets") / "housing.csv"
+BUILT_INS = {
+    "housing": ("Housing prices", "housing.csv", "price_wan"),
+    "diabetes": ("Diabetes progression", "diabetes_progression.csv", "progression_1y"),
+    "friedman": ("Friedman nonlinear regression", "friedman.csv", "response"),
+}
+
+
+def built_in(key):
+    _, filename, target = BUILT_INS[key]
+    path = Path(__file__).with_name("datasets") / filename
+    return Source.read(filename, path.read_bytes()), target
 
 
 @dataclass
@@ -35,7 +45,9 @@ class Source:
 
 @dataclass
 class Dataset:
-    source: Source
+    name: str
+    digest: str
+    total: int
     target: str
     features: list[str]
     values: np.ndarray
@@ -43,11 +55,11 @@ class Dataset:
 
     @property
     def dropped(self):
-        return len(self.source.table) - len(self.rows)
+        return self.total - len(self.rows)
 
     @property
     def signature(self):
-        return self.source.digest, self.target, tuple(self.features)
+        return self.digest, self.target, tuple(self.features)
 
     @classmethod
     def select(cls, source, target, features):
@@ -59,7 +71,7 @@ class Dataset:
         with np.errstate(over="ignore", invalid="ignore"):
             values = numeric.to_numpy(dtype=np.float32)
         valid = np.isfinite(values).all(axis=1)
-        return cls(source, target, features, values[valid], np.flatnonzero(valid) + 1)
+        return cls(source.name, source.digest, len(source.table), target, features, values[valid], np.flatnonzero(valid) + 1)
 
     def scope(self, split):
         digest = hashlib.sha256(json.dumps([self.signature, split.seed]).encode())
