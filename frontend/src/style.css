@@ -43,6 +43,7 @@ input[type='number'] { width: 9rem; max-width: 100%; }
 .confirm { padding: .4rem .6rem; border: 1px solid var(--border); }
 .config-group { width: 100%; }
 .config-group .table-scroll { margin-top: .75rem; }
+.python-code pre { max-height: 32rem; overflow: auto; border: 1px solid var(--border); background: var(--shade); padding: .75rem; }
 .fields label { display: grid; gap: .2rem; overflow-wrap: anywhere; }
 fieldset { min-width: 0; border: 1px solid var(--border); padding: .5rem .75rem .65rem; }
 .facts { display: grid; grid-template-columns: max-content minmax(0, auto); justify-content: start; gap: .2rem 1rem; margin: .6rem 0; overflow-wrap: anywhere; }

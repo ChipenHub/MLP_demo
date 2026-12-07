@@ -9,14 +9,19 @@ from secrets import token_hex
 from threading import Condition, Thread
 
 import numpy as np
+import skops.io
 import torch
 
+from .classical import ALGORITHMS, fit_classical
 from .data import Dataset
 from .training import RunConfig, fit
 
 CHECKPOINT_EVERY = 10
 SUMMARY = "id, name, dataset, status, created, config, epoch, best, mae, error"
 LOG = logging.getLogger(__name__)
+BOOSTING_TYPES = ["sklearn._loss.link.IdentityLink", "sklearn._loss.link.Interval", "sklearn._loss.loss.HalfSquaredError",
+                  "sklearn.ensemble._hist_gradient_boosting.binning._BinMapper",
+                  "sklearn.ensemble._hist_gradient_boosting.predictor.TreePredictor"]
 
 
 def timestamp():
@@ -31,6 +36,14 @@ def pack(record):
 
 def unpack(blob):
     return torch.load(BytesIO(blob), map_location="cpu", weights_only=True)
+
+
+def load_result(blob):
+    result = unpack(blob)
+    if "estimator" in result:
+        trusted = BOOSTING_TYPES if result["algorithm"] == "boosting" else []
+        result["model"] = skops.io.loads(result.pop("estimator"), trusted=trusted)
+    return result
 
 
 def pack_data(data):
@@ -123,6 +136,9 @@ class RunManager:
         config = json.loads(item.pop("config"))
         item["epochs"] = config["epochs"]
         item["activation"] = config["activation"]
+        item["algorithm"] = config.get("algorithm", "mlp")
+        item["algorithm_label"] = ALGORITHMS[item["algorithm"]][0]
+        item["can_pause"] = row["status"] == "Queued" or (row["status"] == "Running" and item["algorithm"] == "mlp")
         if row["id"] == self.active and self.live_history:
             item["epoch"] = len(self.live_history)
         return item
@@ -145,7 +161,7 @@ class RunManager:
 
     def change(self, run_id, action, name=None):
         with self.condition, self.db() as db:
-            row = db.execute("SELECT status, name FROM runs WHERE id = ?", (run_id,)).fetchone()
+            row = db.execute("SELECT status, name, config FROM runs WHERE id = ?", (run_id,)).fetchone()
             if row is None:
                 raise KeyError(run_id)
             status = row["status"]
@@ -156,7 +172,8 @@ class RunManager:
                     raise ValueError("That model name is already in use.")
                 db.execute("UPDATE runs SET name = ?, name_key = ? WHERE id = ?", (name, name.casefold(), run_id))
                 self.event(db, run_id, f"Renamed to {name}")
-            elif action == "pause" and status in ("Queued", "Running"):
+            elif action == "pause" and (status == "Queued" or
+                                        status == "Running" and json.loads(row["config"]).get("algorithm", "mlp") == "mlp"):
                 self.transition(db, run_id, "Paused" if status == "Queued" else "Pausing")
             elif action == "resume" and status == "Paused":
                 self.transition(db, run_id, "Queued", "Queued to resume")
@@ -165,6 +182,13 @@ class RunManager:
             else:
                 raise ValueError(f"Cannot {action} a model with status {status}.")
             self.condition.notify()
+
+    def config_inputs(self, run_id):
+        with self.db() as db:
+            row = db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+        if row is None:
+            raise KeyError(run_id)
+        return unpack_data(row), RunConfig(**json.loads(row["config"]))
 
     def evaluation_inputs(self, run_id):
         with self.db() as db:
@@ -213,13 +237,20 @@ class RunManager:
         try:
             data = unpack_data(row)
             config = RunConfig(**json.loads(row["config"]))
-            checkpoint = unpack(row["checkpoint"]) if row["checkpoint"] else None
-            result = fit(data, config, lambda history, snapshot: self.progress(run_id, history, snapshot), checkpoint)
-            history = result.pop("history")
+            if config.algorithm == "mlp":
+                checkpoint = unpack(row["checkpoint"]) if row["checkpoint"] else None
+                result = fit(data, config, lambda history, snapshot: self.progress(run_id, history, snapshot), checkpoint)
+                history = result.pop("history")
+                best = result["state"]["epoch"]
+                epoch = len(history)
+            else:
+                result = fit_classical(data, config)
+                result.update(algorithm=config.algorithm, estimator=skops.io.dumps(result.pop("model")))
+                history, best, epoch = [], None, 1
             blob = pack(result)
             with self.condition, self.db() as db:
                 updated = db.execute("""UPDATE runs SET result = ?, checkpoint = NULL, history = ?, epoch = ?, best = ?, mae = ?
-                                       WHERE id = ?""", (blob, json.dumps(history), len(history), result["state"]["epoch"], result["mae"], run_id))
+                                       WHERE id = ?""", (blob, json.dumps(history), epoch, best, result["mae"], run_id))
                 if updated.rowcount:
                     self.transition(db, run_id, "Completed")
         except TrainingStopped:

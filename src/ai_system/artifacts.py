@@ -1,0 +1,136 @@
+from dataclasses import asdict
+from functools import lru_cache
+from inspect import getsource
+from pprint import pformat
+from textwrap import dedent
+
+from . import training
+from .classical import ALGORITHMS, PYTHON_IMPORTS, PYTHON_SECTIONS
+from .data import BUILT_INS, built_in, numeric_rows, read_table
+from .training import ACTIVATIONS, RunConfig
+
+
+def integer(value, low, high, label):
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f"{label} must be an integer from {low} to {high}.")
+    return value
+
+
+def parse_config(form):
+    algorithm = form.get("algorithm", "mlp")
+    if not isinstance(algorithm, str) or algorithm not in ALGORITHMS:
+        raise ValueError("Select an algorithm.")
+    train = integer(form.get("train"), 1, 98, "Training percentage")
+    validation = integer(form.get("validation"), 1, 98, "Validation percentage")
+    if train + validation >= 100:
+        raise ValueError("Reserve at least 1% for the test set.")
+    seed = integer(form.get("seed"), 0, 2147483647, "Random seed")
+    if algorithm != "mlp":
+        params = form.get("params", {})
+        if not isinstance(params, dict) or set(params) - {key for key, *_ in ALGORITHMS[algorithm][1]}:
+            raise ValueError("Invalid algorithm parameters.")
+        validated = {key: integer(params.get(key, default), low, high, label)
+                     for key, label, default, low, high in ALGORITHMS[algorithm][1]}
+        return RunConfig(train, validation, seed, [], "", 1, 0.0, algorithm, validated)
+    activation, rate, hidden = form.get("activation"), form.get("rate"), form.get("hidden")
+    if not isinstance(activation, str) or activation not in ACTIVATIONS:
+        raise ValueError("Select an activation function.")
+    if type(rate) not in (float, int) or not 0.00001 <= rate <= 0.1:
+        raise ValueError("Learning rate must be from 0.00001 to 0.1.")
+    if not isinstance(hidden, list) or not 1 <= len(hidden) <= 8:
+        raise ValueError("Use one to eight hidden layers.")
+    return RunConfig(train, validation, seed, [integer(n, 1, 256, "Layer width") for n in hidden], activation,
+                     integer(form.get("epochs"), 1, 1000, "Epochs"), rate)
+
+
+def fields(form):
+    target, features = form.get("target"), form.get("features")
+    if (not isinstance(target, str) or not target or not isinstance(features, list) or not features
+            or not all(isinstance(col, str) and col for col in features) or target in features
+            or len(set(features)) != len(features)):
+        raise ValueError("Select a target and distinct input columns.")
+    return target, features
+
+
+def filename(name):
+    if not isinstance(name, str):
+        raise ValueError("Invalid dataset filename.")
+    name = name.replace("\\", "/").rsplit("/", 1)[-1]
+    if not name.lower().endswith(".csv") or "\x00" in name:
+        raise ValueError("Invalid dataset filename.")
+    return name
+
+
+@lru_cache(maxsize=3)
+def builtin_digest(key):
+    return built_in(key)[0].digest
+
+
+def configuration(data, config, drop):
+    key = next((key for key, (_, name, _) in BUILT_INS.items()
+                if data.name == name and data.digest == builtin_digest(key)), None)
+    return dict(version=1, dataset=filename(data.name), builtin=key, target=data.target,
+                features=data.features, drop=drop, training=asdict(config))
+
+
+def import_configuration(form):
+    version, settings = form.get("version"), form.get("training")
+    if type(version) is not int or version != 1 or not isinstance(settings, dict):
+        raise ValueError("Unsupported configuration format.")
+    target, features = fields(form)
+    name = filename(form.get("dataset"))
+    key = form.get("builtin")
+    if key is not None and (not isinstance(key, str) or key not in BUILT_INS or name != BUILT_INS[key][1]):
+        raise ValueError("Invalid built-in dataset reference.")
+    if type(form.get("drop")) is not bool:
+        raise ValueError("Invalid row cleaning setting.")
+    return dict(version=1, dataset=name, builtin=key, target=target, features=features,
+                drop=form["drop"], training=asdict(parse_config(settings)))
+
+
+@lru_cache(maxsize=2)
+def python_runtime(mlp):
+    numpy_and_csv = """from io import BytesIO
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd"""
+    if mlp:
+        learning = getsource(training).split("\ndef infer(", 1)[0].strip()
+    else:
+        imports = 'from dataclasses import dataclass, field\n\nimport torch\n\nCPU = torch.device("cpu")'
+        learning = "\n\n\n".join([PYTHON_IMPORTS, imports, getsource(training.RunConfig).strip(),
+                                    getsource(training.Split).strip(),
+                                    *(getsource(section).strip() for section in PYTHON_SECTIONS)])
+    return "\n\n\n".join((numpy_and_csv, learning, getsource(read_table).strip(), getsource(numeric_rows).strip()))
+
+
+def python_script(config):
+    mlp = config["training"]["algorithm"] == "mlp"
+    dependencies = "numpy, pandas, torch" if mlp else "numpy, pandas, torch, scikit-learn"
+    header = f"# Requires: {dependencies}\n\n"
+    settings = f"CONFIG = {pformat(config, sort_dicts=False)}"
+    call = 'fit(data, config, lambda *_: None)' if mlp else 'fit_classical(data, config)'
+    metric = '"best_epoch": record["state"]["epoch"]' if mlp else '"validation_mae": record["validation_mae"]'
+    entry = dedent(f'''
+        def main():
+            torch.set_num_threads(1)
+            csv = Path(__file__).resolve().with_name(CONFIG["dataset"])
+            table = read_table(csv.read_bytes())
+            features = CONFIG["features"]
+            values, rows = numeric_rows(table, CONFIG["target"], features)
+            if len(rows) < len(table) and not CONFIG["drop"]:
+                raise ValueError("Invalid rows found; review the CSV or allow dropping them in CONFIG.")
+            data = SimpleNamespace(values=values, rows=rows, features=features)
+            config = RunConfig(**CONFIG["training"])
+            record = {call}
+            report = {{{metric}, "test_mae": record["mae"]}}
+            print(json.dumps(report, indent=2))
+
+
+        if __name__ == "__main__":
+            main()
+    ''').strip()
+    return header + "\n\n\n".join((python_runtime(mlp), settings, entry)) + "\n"

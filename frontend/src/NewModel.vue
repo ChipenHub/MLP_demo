@@ -1,16 +1,21 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { api, message } from './api.js'
 import TableView from './TableView.vue'
 
 const emit = defineEmits(['created'])
-const options = ref({ datasets: [], activations: ['ReLU'] })
+const options = ref({ datasets: [], activations: [], algorithms: [] })
 const builtIn = ref('')
 const source = ref(null)
 const fields = ref({ target: '', features: [], drop: false })
 const stats = ref(null)
 const configure = ref(false)
-const config = ref({ train: 70, validation: 15, seed: 42, hidden: [32, 16], activation: 'ReLU', epochs: 150, rate: 0.001 })
+const config = ref({ train: 70, validation: 15, seed: 42, hidden: [32, 16], activation: 'ReLU', epochs: 150, rate: 0.001, algorithm: 'mlp', params: {} })
+const imported = ref(null)
+const artifacts = ref(null)
+const artifactError = ref('')
+const copied = ref(false)
+const algorithm = computed(() => options.value.algorithms.find(option => option.id === config.value.algorithm))
 const busy = ref(false)
 const error = ref('')
 const features = computed(() => source.value?.columns.filter(col => col !== fields.value.target) || [])
@@ -33,20 +38,46 @@ async function act(task) {
 
 onMounted(() => act(async () => { options.value = await api('options') }))
 
-function load(form) {
-  act(async () => {
-    const data = await api('dataset', form)
-    source.value = data
-    fields.value = { target: data.target, features: data.columns.filter(col => col !== data.target), drop: false }
-    stats.value = null
-  })
+async function load(form) {
+  const data = await api('dataset', form)
+  const prior = imported.value
+  if (prior && ![prior.target, ...prior.features].every(col => data.columns.includes(col))) {
+    throw new Error('This CSV does not contain the columns in the imported configuration.')
+  }
+  source.value = data
+  fields.value = prior ? { target: prior.target, features: [...prior.features], drop: prior.drop }
+    : { target: data.target, features: data.columns.filter(col => col !== data.target), drop: false }
+  stats.value = null
+  imported.value = null
+}
+
+function builtInForm(key) {
+  const form = new FormData()
+  form.append('dataset', key)
+  return form
 }
 
 function selectBuiltIn() {
-  if (!builtIn.value) return
-  const form = new FormData()
-  form.append('dataset', builtIn.value)
-  load(form)
+  if (builtIn.value) act(() => load(builtInForm(builtIn.value)))
+}
+
+function importFile(event) {
+  const file = event.target.files[0]
+  event.target.value = ''
+  if (!file) return
+  act(async () => {
+    let json
+    if (file.size > 64 * 1024) throw new Error('Configuration files must be no larger than 64 KiB.')
+    try { json = JSON.parse(await file.text()) }
+    catch { throw new Error('Select a valid JSON configuration file.') }
+    imported.value = await api('config/import', json)
+    config.value = imported.value.training
+    source.value = null
+    stats.value = null
+    configure.value = false
+    builtIn.value = imported.value.builtin || ''
+    if (builtIn.value) await load(builtInForm(builtIn.value))
+  })
 }
 
 function selectFile(event) {
@@ -56,7 +87,7 @@ function selectFile(event) {
   builtIn.value = ''
   const form = new FormData()
   form.append('file', file)
-  load(form)
+  act(() => load(form))
 }
 
 function fieldsChanged() {
@@ -80,11 +111,57 @@ function resize(depth) {
   config.value.hidden = Array.from({ length: depth }, (_, i) => config.value.hidden[i] ?? 16)
 }
 
+function updateAlgorithm(id) {
+  config.value.algorithm = id
+  config.value.params = Object.fromEntries(algorithm.value.params.map(([key, , value]) => [key, value]))
+  if (id === 'mlp' && !config.value.hidden.length) {
+    Object.assign(config.value, { hidden: [32, 16], activation: 'ReLU', epochs: 150, rate: 0.001 })
+  }
+}
+
+function requestConfig() {
+  return { source: source.value.source, ...fields.value, ...config.value }
+}
+
 function submit() {
   act(async () => {
-    const run = await api('models', { source: source.value.source, ...fields.value, ...config.value })
+    const run = await api('models', requestConfig())
     emit('created', run.id)
   })
+}
+
+watch([configure, config], (_, __, cleanup) => {
+  artifacts.value = null
+  artifactError.value = ''
+  copied.value = false
+  if (!configure.value) return
+  let active = true
+  const timer = setTimeout(async () => {
+    try {
+      const result = await api('config/preview', requestConfig())
+      if (active) artifacts.value = result
+    } catch (failure) {
+      if (active) artifactError.value = message(failure)
+    }
+  }, 300)
+  cleanup(() => { active = false; clearTimeout(timer) })
+}, { deep: true })
+
+function downloadConfig() {
+  const blob = new Blob([JSON.stringify(artifacts.value.config, null, 2) + '\n'], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = 'model-config.json'
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+async function copyCode() {
+  try {
+    await navigator.clipboard.writeText(artifacts.value.python)
+    copied.value = true
+  } catch { artifactError.value = 'Clipboard access failed.' }
 }
 </script>
 
@@ -93,6 +170,10 @@ function submit() {
   <p v-if="error" class="error" role="alert">{{ error }}</p>
   <section v-if="!configure">
     <div class="actions">
+      <label class="file-button">
+        <input type="file" accept=".json,application/json" aria-label="Import configuration" :disabled="busy" @change="importFile">
+        <span>Import configuration</span>
+      </label>
       <label class="file-button">
         <input type="file" accept=".csv,text/csv" aria-label="Upload CSV" :disabled="busy" @change="selectFile">
         <span>Upload CSV</span>
@@ -103,6 +184,7 @@ function submit() {
         <option v-for="[key, label] in options.datasets" :key="key" :value="key">{{ label }}</option>
       </select>
     </div>
+    <dl v-if="imported && !source" class="facts"><dt>CSV file</dt><dd>{{ imported.dataset }}</dd></dl>
     <template v-if="source">
       <h2>Data preview</h2>
       <dl class="facts"><dt>File</dt><dd>{{ source.name }}</dd><dt>Rows</dt><dd>{{ source.rows }}</dd></dl>
@@ -128,7 +210,13 @@ function submit() {
       </div>
       <TableView :headers="['Partition', 'Share (%)', 'Rows']" :rows="splitRows" />
     </fieldset>
-    <fieldset class="config-group">
+    <div class="actions">
+      <label for="algorithm">Algorithm</label>
+      <select id="algorithm" :value="config.algorithm" @change="updateAlgorithm($event.target.value)">
+        <option v-for="item in options.algorithms" :key="item.id" :value="item.id">{{ item.label }}</option>
+      </select>
+    </div>
+    <fieldset v-if="config.algorithm === 'mlp'" class="config-group">
       <legend>Network</legend>
       <div class="actions">
         <label for="depth">Hidden layers</label>
@@ -140,16 +228,36 @@ function submit() {
         <label v-for="(_, i) in config.hidden" :key="i">Layer {{ i + 1 }} <input v-model.number="config.hidden[i]" type="number" min="1" max="256"></label>
       </div>
     </fieldset>
-    <fieldset class="config-group">
+    <fieldset v-if="config.algorithm === 'mlp'" class="config-group">
       <legend>Training</legend>
       <div class="fields">
         <label>Epochs <input v-model.number="config.epochs" type="number" min="1" max="1000"></label>
         <label>Learning rate <input v-model.number="config.rate" type="number" step="any" min="0.00001" max="0.1"></label>
       </div>
     </fieldset>
+    <fieldset v-else class="config-group">
+      <legend>Parameters</legend>
+      <div class="fields">
+        <label v-for="[key, label, , min, max] in algorithm?.params" :key="key">{{ label }}
+          <input v-model.number="config.params[key]" type="number" :min="min" :max="max">
+        </label>
+      </div>
+    </fieldset>
     <div class="actions">
       <button type="button" :disabled="busy" @click="configure = false; error = ''">Back</button>
-      <button class="primary" type="submit" :disabled="busy">Start training</button>
+      <button type="button" :disabled="!artifacts" @click="downloadConfig">Export configuration</button>
+      <button class="primary" type="submit" :disabled="busy || !artifacts">Start training</button>
     </div>
   </form>
+  <section v-if="configure" class="python-code">
+    <h2>Python code</h2>
+    <p v-if="artifactError" class="error" role="alert">{{ artifactError }}</p>
+    <template v-if="artifacts">
+      <div class="actions">
+        <button type="button" @click="copyCode">{{ copied ? 'Copied' : 'Copy Python' }}</button>
+        <a v-if="source.builtin" :href="`/api/datasets/${source.builtin}`">Download CSV</a>
+      </div>
+      <pre tabindex="0"><code>{{ artifacts.python }}</code></pre>
+    </template>
+  </section>
 </template>

@@ -2,12 +2,10 @@ from time import perf_counter
 
 import numpy as np
 from sklearn.dummy import DummyRegressor
-from sklearn.ensemble import RandomForestRegressor
 from sklearn.linear_model import LinearRegression
-from sklearn.neighbors import KNeighborsRegressor
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
-from sklearn.tree import DecisionTreeRegressor
+from threadpoolctl import threadpool_limits
 
 from .training import infer
 
@@ -17,14 +15,10 @@ def baselines(data, split):
     x, y = data.values[:, :-1].astype(float), data.values[:, -1].astype(float)
     estimators = {
         "Mean baseline": DummyRegressor(strategy="mean"),
-        "Linear regression": LinearRegression(),
-        "KNN": KNeighborsRegressor(n_neighbors=min(5, len(train))),
-        "Decision tree": DecisionTreeRegressor(random_state=split.seed),
-        "Random forest": RandomForestRegressor(n_estimators=100, random_state=split.seed, n_jobs=1),
+        "Linear regression": make_pipeline(StandardScaler(), LinearRegression()),
     }
     models = {}
-    for name, estimator in estimators.items():
-        model = make_pipeline(StandardScaler(), estimator)
+    for name, model in estimators.items():
         started = perf_counter()
         model.fit(x[train], y[train])
         seconds = perf_counter() - started
@@ -32,12 +26,19 @@ def baselines(data, split):
     return models
 
 
-def compare(test, networks, classic):
+def predict_run(record, values):
+    if "model" in record:
+        with threadpool_limits(limits=1):
+            return record["model"].predict(values.astype(float))
+    return infer(record, values)
+
+
+def compare(test, runs, references):
     truth = test[:, -1].astype(float)
     spread = np.sum((truth - truth.mean()) ** 2)
-    outputs = {name: (values, seconds) for name, (_, values, seconds) in classic.items()}
-    outputs.update({name: (infer(record, test[:, :-1]).astype(float), record["seconds"])
-                    for name, record in networks.items()})
+    outputs = {name: (values, seconds) for name, (_, values, seconds) in references.items()}
+    outputs.update({name: (predict_run(record, test[:, :-1]).astype(float), record["seconds"])
+                    for name, record in runs.items()})
     scores = []
     for name, (values, seconds) in outputs.items():
         error = values - truth
@@ -46,10 +47,8 @@ def compare(test, networks, classic):
     return sorted(scores, key=lambda row: row[3]), outputs
 
 
-def predict_sample(values, networks, classic):
+def predict_sample(values, runs, references):
     sample = np.asarray([values], dtype=float)
-    if not np.isfinite(sample).all() or np.abs(sample).max() > np.finfo(np.float32).max:
-        raise ValueError("Enter a finite number for every feature.")
-    outputs = {name: model.predict(sample)[0] for name, (model, _, _) in classic.items()}
-    outputs.update({name: infer(record, sample)[0] for name, record in networks.items()})
+    outputs = {name: model.predict(sample)[0] for name, (model, _, _) in references.items()}
+    outputs.update({name: predict_run(record, sample)[0] for name, record in runs.items()})
     return [(name, float(value) if np.isfinite(value) else None) for name, value in outputs.items()]

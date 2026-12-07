@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+DATASET_DIR = Path(__file__).with_name("datasets")
 BUILT_INS = {
     "housing": ("Housing prices", "housing.csv", "price_wan"),
     "diabetes": ("Diabetes progression", "diabetes_progression.csv", "progression_1y"),
@@ -16,8 +17,30 @@ BUILT_INS = {
 
 def built_in(key):
     _, filename, target = BUILT_INS[key]
-    path = Path(__file__).with_name("datasets") / filename
+    path = DATASET_DIR / filename
     return Source.read(filename, path.read_bytes()), target
+
+
+def read_table(blob):
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            table = pd.read_csv(BytesIO(blob), encoding=encoding)
+        except UnicodeDecodeError:
+            continue
+        except (ValueError, TypeError):
+            raise ValueError("Invalid CSV file.") from None
+        if len(table.columns) < 2:
+            raise ValueError("At least two columns are required.")
+        return table
+    raise ValueError("CSV encoding must be UTF-8 or GB18030.")
+
+
+def numeric_rows(table, target, features):
+    numeric = table[[*features, target]].apply(pd.to_numeric, errors="coerce")
+    with np.errstate(over="ignore", invalid="ignore"):
+        values = numeric.to_numpy(dtype=np.float32)
+    valid = np.isfinite(values).all(axis=1)
+    return values[valid], np.flatnonzero(valid) + 1
 
 
 @dataclass
@@ -28,19 +51,7 @@ class Source:
 
     @classmethod
     def read(cls, name, blob):
-        for encoding in ("utf-8-sig", "gb18030"):
-            try:
-                table = pd.read_csv(BytesIO(blob), encoding=encoding)
-                break
-            except UnicodeDecodeError:
-                continue
-            except (ValueError, TypeError):
-                raise ValueError("Invalid CSV file.") from None
-        else:
-            raise ValueError("CSV encoding must be UTF-8 or GB18030.")
-        if len(table.columns) < 2:
-            raise ValueError("At least two columns are required.")
-        return cls(name, hashlib.sha256(blob).hexdigest(), table)
+        return cls(name, hashlib.sha256(blob).hexdigest(), read_table(blob))
 
 
 @dataclass
@@ -67,11 +78,8 @@ class Dataset:
         if target not in columns or target in features or not set(features).issubset(columns):
             raise ValueError("Select a target and distinct input columns.")
         features = list(dict.fromkeys(features))
-        numeric = source.table[[*features, target]].apply(pd.to_numeric, errors="coerce")
-        with np.errstate(over="ignore", invalid="ignore"):
-            values = numeric.to_numpy(dtype=np.float32)
-        valid = np.isfinite(values).all(axis=1)
-        return cls(source.name, source.digest, len(source.table), target, features, values[valid], np.flatnonzero(valid) + 1)
+        values, rows = numeric_rows(source.table, target, features)
+        return cls(source.name, source.digest, len(source.table), target, features, values, rows)
 
     def scope(self, split):
         digest = hashlib.sha256(json.dumps([self.signature, split.seed]).encode())

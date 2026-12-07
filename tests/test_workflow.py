@@ -1,4 +1,7 @@
+import json
 import re
+import subprocess
+import sys
 import unittest
 from io import BytesIO
 from pathlib import Path
@@ -10,6 +13,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
+from ai_system.classical import ALGORITHMS
 from ai_system.data import BUILT_INS, Dataset, built_in
 from ai_system.evaluation import baselines, compare
 from ai_system.runs import RunManager, unpack
@@ -87,7 +91,8 @@ class WorkflowTest(unittest.TestCase):
         self.post(f"models/{one}/rename", {"name": "Housing run"})
         self.post(f"models/{two}/rename", {"name": "housing RUN"}, 400)
         result = self.client.get(f"/api/models/{one}/evaluation").json
-        self.assertEqual(len(result["models"]), 7)
+        self.assertEqual(len(result["models"]), 4)
+        self.assertEqual({key for key, _ in result["models"]}, {one, two, "Mean baseline", "Linear regression"})
         self.assertEqual(len(result["rows"]), 10)
         self.assertEqual(result["count"], 75)
         expanded = self.client.get(f"/api/models/{one}/evaluation?expanded=1&page=2&model={two}").json
@@ -156,6 +161,40 @@ class WorkflowTest(unittest.TestCase):
         self.status(self.train(), "Completed")
         self.assertEqual(self.client.get(f"/api/models/{removed}").status_code, 404)
 
+    def test_config_round_trip_and_standalone_training_for_all_algorithms(self):
+        csv_file = Path(__file__).resolve().parents[1] / 'src' / 'ai_system' / 'datasets' / 'housing.csv'
+        script_dir = self.manager.path.parent / 'standalone'
+        script_dir.mkdir()
+        (script_dir / csv_file.name).write_bytes(csv_file.read_bytes())
+        source = self.source()
+        for algorithm, (_, params) in ALGORITHMS.items():
+            with self.subTest(algorithm=algorithm):
+                form = {**source, **CONFIG, 'algorithm': algorithm}
+                form['params'] = {key: min(default, low + 2) for key, _, default, low, _ in params}
+                preview = self.post('config/preview', form)
+                exported = preview['config']
+                self.assertEqual(exported['builtin'], 'housing')
+                self.assertEqual(exported['training']['algorithm'], algorithm)
+                self.assertNotIn('source', exported)
+                self.assertEqual(self.post('config/import', exported), exported)
+                identifier = self.post('models', {**source, **exported['training']}, 201)['id']
+                details = self.status(identifier, 'Completed')
+                self.assertEqual(self.client.get(f'/api/models/{identifier}/config').json, exported)
+                evaluation = self.client.get(f'/api/models/{identifier}/evaluation').json
+                row = next(score for score in evaluation['scores'] if score[0].endswith(identifier))
+                self.assertAlmostEqual(row[3], details['mae'])
+                predicted = self.post(f'models/{identifier}/predict', {'values': evaluation['defaults']})
+                self.assertTrue(all(value is not None for _, value in predicted['predictions']))
+                script = script_dir / 'train.py'
+                script.write_text(preview['python'], encoding='utf-8')
+                result = subprocess.run([sys.executable, '-I', str(script)], cwd=script_dir.parent,
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertAlmostEqual(report['test_mae'], details['mae'])
+                if algorithm == 'mlp':
+                    self.assertEqual(report['best_epoch'], details['best'])
+
     def test_upload_consent_and_invalid_settings(self):
         source = self.post("dataset", {"file": (BytesIO(b"x,y\n1,2\n2,4\n3,6\n4,8\n5,10\n6,12\ninf,14\n"), "sample.csv")}, form=True)
         self.assertEqual(source["preview"][-1], [None, 14])
@@ -163,6 +202,12 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.post("dataset/selection", fields, 400)["dropped"], 1)
         fields["drop"] = True
         self.assertEqual(self.post("dataset/selection", fields)["rows"], 6)
+        exported = self.post('config/preview', {**fields, **CONFIG, 'train': 60, 'validation': 20})['config']
+        self.assertIsNone(exported['builtin'])
+        self.assertEqual(exported['dataset'], 'sample.csv')
+        self.assertTrue(self.post('config/import', exported)['drop'])
+        self.post('config/import', {**exported, 'version': 2}, 400)
+        self.post('config/import', {**exported, 'target': 'x'}, 400)
         self.post("models", {**fields, **CONFIG, "train": 98, "validation": 2}, 400)
         self.post("models", {**fields, **CONFIG, "activation": "Softmax"}, 400)
         self.assertEqual(self.client.post("/api/models", json={}).status_code, 403)
@@ -193,7 +238,7 @@ class ModelTest(unittest.TestCase):
         test = data.values[split.ids[2].numpy()]
         classic = baselines(data, split)
         scores, outputs = compare(test, {}, classic)
-        self.assertEqual(len(scores), 5)
+        self.assertEqual(len(scores), 2)
         self.assertAlmostEqual(scores[0][1], 1)
         self.assertAlmostEqual(scores[0][3], 0)
         average = data.values[split.ids[0], -1].astype(float).mean()

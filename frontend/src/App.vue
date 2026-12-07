@@ -102,21 +102,24 @@ async function action(item, command, body = {}) {
         </div>
         <div class="table-scroll">
           <table>
-            <thead><tr><th v-for="label in ['Name', 'Dataset', 'Status', 'Epoch', 'Created (UTC)', 'Actions']" :key="label" scope="col">{{ label }}</th></tr></thead>
+            <thead><tr><th v-for="label in ['Name', 'Dataset', 'Algorithm', 'Status', 'Progress', 'Created (UTC)', 'Actions']" :key="label" scope="col">{{ label }}</th></tr></thead>
             <tbody>
               <tr v-for="item in visible" :key="item.id">
-                <td><a :href="modelLink(item.id)">{{ item.name }}</a></td><td>{{ item.dataset }}</td><td>{{ item.status }}</td>
+                <td><a :href="modelLink(item.id)">{{ item.name }}</a></td><td>{{ item.dataset }}</td><td>{{ item.algorithm_label }}</td><td>{{ item.status }}</td>
                 <td>{{ item.epoch }} / {{ item.epochs }}</td><td>{{ item.created.slice(0, 19).replace('T', ' ') }}</td>
                 <td><RunActions :model="item" :busy="busy" @action="action" /></td>
               </tr>
-              <tr v-if="!visible.length"><td colspan="6">No models</td></tr>
+              <tr v-if="!visible.length"><td colspan="7">No models</td></tr>
             </tbody>
           </table>
         </div>
       </section>
       <section v-else-if="model">
         <h1>{{ model.name }}</h1>
-        <a href="#/models">Back to models</a>
+        <div class="actions">
+          <a href="#/models">Back to models</a>
+          <a :href="`/api/models/${model.id}/config`" :download="`${model.id}-config.json`">Export configuration</a>
+        </div>
         <RunActions :model="model" :busy="busy" details @action="action" />
         <form class="actions" novalidate @submit.prevent="action(model, 'rename', { name: rename })">
           <label for="rename">Name</label><input id="rename" v-model="rename" maxlength="80">
@@ -124,8 +127,9 @@ async function action(item, command, body = {}) {
         </form>
         <dl class="facts">
           <dt>ID</dt><dd>{{ model.id }}</dd><dt>Status</dt><dd>{{ model.status }}</dd>
-          <dt>Epoch</dt><dd>{{ model.epoch }} / {{ model.epochs }}</dd>
-          <template v-if="model.best"><dt>Best epoch</dt><dd>{{ model.best }}</dd><dt>Test MAE</dt><dd>{{ format(model.mae) }}</dd></template>
+          <dt>{{ model.algorithm === 'mlp' ? 'Epoch' : 'Progress' }}</dt><dd>{{ model.epoch }} / {{ model.epochs }}</dd>
+          <template v-if="model.best"><dt>Best epoch</dt><dd>{{ model.best }}</dd></template>
+          <template v-if="model.mae != null"><dt>Test MAE</dt><dd>{{ format(model.mae) }}</dd></template>
         </dl>
         <progress v-if="['Queued', 'Running', 'Pausing'].includes(model.status)" :value="model.epoch" :max="model.epochs" aria-label="Training progress"></progress>
         <p v-if="model.error" class="error" role="alert">{{ model.error }}</p>
@@ -133,7 +137,10 @@ async function action(item, command, body = {}) {
         <dl class="facts">
           <dt>Dataset</dt><dd>{{ model.dataset }}</dd><dt>Target</dt><dd>{{ model.target }}</dd><dt>Features</dt><dd>{{ model.features.join(', ') }}</dd>
           <dt>Training (%)</dt><dd>{{ model.config.train }}</dd><dt>Validation (%)</dt><dd>{{ model.config.validation }}</dd><dt>Random seed</dt><dd>{{ model.config.seed }}</dd>
-          <dt>Hidden layers</dt><dd>{{ model.config.hidden.length }}</dd><dt>Activation</dt><dd>{{ model.activation }}</dd><dt>Learning rate</dt><dd>{{ model.config.rate }}</dd>
+          <dt>Algorithm</dt><dd>{{ model.algorithm_label }}</dd>
+          <template v-if="model.algorithm === 'mlp'">
+            <dt>Hidden layers</dt><dd>{{ model.config.hidden.length }}</dd><dt>Activation</dt><dd>{{ model.activation }}</dd><dt>Learning rate</dt><dd>{{ model.config.rate }}</dd>
+          </template>
         </dl>
         <template v-if="model.history.length">
           <h2>Loss by epoch</h2><PlotView :points="model.history" :epochs="model.epochs" :best="model.best" />

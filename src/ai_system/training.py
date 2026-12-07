@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import isfinite
 from threading import Lock
 from time import perf_counter
@@ -22,6 +22,8 @@ class RunConfig:
     activation: str
     epochs: int
     rate: float
+    algorithm: str = "mlp"
+    params: dict = field(default_factory=dict)
 
     def split(self, data):
         return Split.create(len(data.rows), self.train, self.validation, self.seed)

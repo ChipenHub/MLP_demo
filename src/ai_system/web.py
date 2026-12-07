@@ -5,14 +5,16 @@ from threading import Lock
 
 import numpy as np
 import torch
-from flask import Flask, abort, request
+from flask import Flask, abort, request, send_from_directory
 from waitress import create_server
 from werkzeug.exceptions import HTTPException
 
-from .data import BUILT_INS, Dataset, Source, built_in
+from .artifacts import configuration, fields, filename, import_configuration, parse_config, python_script
+from .classical import ALGORITHMS
+from .data import BUILT_INS, DATASET_DIR, Dataset, Source, built_in
 from .evaluation import baselines, compare, predict_sample
-from .runs import RunManager, unpack
-from .training import ACTIVATIONS, RunConfig
+from .runs import RunManager, load_result
+from .training import ACTIVATIONS
 
 MB = 1024 ** 2
 FLOAT_LIMIT = float(np.finfo(np.float32).max)
@@ -25,34 +27,11 @@ def body():
     return data
 
 
-def integer(value, low, high, label):
-    if type(value) is not int or not low <= value <= high:
-        raise ValueError(f"{label} must be an integer from {low} to {high}.")
-    return value
-
-
-def parse_config(form):
-    activation, rate, hidden = form.get("activation"), form.get("rate"), form.get("hidden")
-    if not isinstance(activation, str) or activation not in ACTIVATIONS:
-        raise ValueError("Select an activation function.")
-    if type(rate) not in (float, int) or not 0.00001 <= rate <= 0.1:
-        raise ValueError("Learning rate must be from 0.00001 to 0.1.")
-    if not isinstance(hidden, list) or not 1 <= len(hidden) <= 8:
-        raise ValueError("Use one to eight hidden layers.")
-    return RunConfig(integer(form.get("train"), 1, 98, "Training percentage"),
-                     integer(form.get("validation"), 1, 98, "Validation percentage"),
-                     integer(form.get("seed"), 0, 2147483647, "Random seed"),
-                     [integer(n, 1, 256, "Layer width") for n in hidden], activation,
-                     integer(form.get("epochs"), 1, 1000, "Epochs"), rate)
-
-
 def selection(source, form):
-    target, features = form.get("target"), form.get("features")
-    if not isinstance(target, str) or not isinstance(features, list) or not all(isinstance(f, str) for f in features):
-        raise ValueError("Select a target and input columns.")
+    target, features = fields(form)
     data = Dataset.select(source, target, features)
     summary = dict(rows=len(data.rows), dropped=data.dropped)
-    if not features or len(data.rows) < 3:
+    if len(data.rows) < 3:
         return data, summary, "Select input columns with at least three valid rows."
     if data.dropped and form.get("drop") is not True:
         return data, summary, "Confirm removal of invalid rows."
@@ -67,10 +46,10 @@ def source_view(source, target):
                 target=target, preview=preview.values.tolist())
 
 
-def evaluation_view(run_id, data, split, networks, classic, names):
+def evaluation_view(run_id, data, split, runs, classic, names):
     train, _, test = (part.numpy() for part in split.ids)
     actual = data.values[test, -1]
-    scores, outputs = compare(data.values[test], networks, classic)
+    scores, outputs = compare(data.values[test], runs, classic)
     model = request.args.get("model", run_id)
     if model not in outputs:
         model = run_id
@@ -145,7 +124,14 @@ def create_app(database=Path("runs/workbench.sqlite3")):
 
     @app.get("/api/options")
     def options():
-        return dict(datasets=[[key, item[0]] for key, item in BUILT_INS.items()], activations=list(ACTIVATIONS))
+        return dict(datasets=[[key, item[0]] for key, item in BUILT_INS.items()], activations=list(ACTIVATIONS),
+                    algorithms=[dict(id=key, label=label, params=params) for key, (label, params) in ALGORITHMS.items()])
+
+    @app.get("/api/datasets/<key>")
+    def download_builtin(key):
+        if key not in BUILT_INS:
+            abort(404)
+        return send_from_directory(DATASET_DIR, BUILT_INS[key][1], as_attachment=True)
 
     @app.post("/api/dataset")
     def dataset():
@@ -159,20 +145,35 @@ def create_app(database=Path("runs/workbench.sqlite3")):
             blob = upload.stream.read(16 * MB + 1)
             if len(blob) > 16 * MB:
                 abort(413, "Maximum CSV size is 16 MiB.")
-            source = Source.read(upload.filename, blob)
+            source = Source.read(filename(upload.filename), blob)
             target = source.table.columns[-1]
         token = token_hex(16)
         with drafts_lock:
             drafts[token] = source
             if len(drafts) > 8:
                 drafts.popitem(last=False)
-        return dict(source=token, **source_view(source, target))
+        return dict(source=token, builtin=key if key in BUILT_INS else None, **source_view(source, target))
 
     @app.post("/api/dataset/selection")
     def select_fields():
         form = body()
         _, summary, error = selection(draft(form), form)
         return (dict(**summary, error=error), 400) if error else summary
+
+    @app.post("/api/config/import")
+    def import_config():
+        return import_configuration(body())
+
+    @app.post("/api/config/preview")
+    def config_preview():
+        form = body()
+        data, summary, error = selection(draft(form), form)
+        if error:
+            return dict(**summary, error=error), 400
+        config = parse_config(form)
+        config.split(data)
+        exported = configuration(data, config, form.get("drop") is True)
+        return dict(config=exported, python=python_script(exported))
 
     @app.get("/api/models")
     def list_models():
@@ -193,6 +194,14 @@ def create_app(database=Path("runs/workbench.sqlite3")):
             return manager().details(run_id)
         except KeyError:
             abort(404, "Model not found.")
+
+    @app.get("/api/models/<run_id>/config")
+    def model_config(run_id):
+        try:
+            data, config = manager().config_inputs(run_id)
+        except KeyError:
+            abort(404, "Model not found.")
+        return configuration(data, config, bool(data.dropped))
 
     @app.post("/api/models/<run_id>/<action>")
     def model_action(run_id, action):
@@ -217,17 +226,18 @@ def create_app(database=Path("runs/workbench.sqlite3")):
         except KeyError:
             abort(404, "Model not found.")
         split = config.split(data)
-        networks = {row["id"]: unpack(row["result"]) for row in related}
-        names = {row["id"]: f"MLP: {row['name']}" for row in related}
+        runs = {row["id"]: load_result(row["result"]) for row in related}
+        names = {row["id"]: f"{ALGORITHMS[runs[row['id']].get('algorithm', 'mlp')][0]}: {row['name']}"
+                 for row in related}
         classic = classic_models(scope, data, split)
         if request.method == "GET":
-            return evaluation_view(run_id, data, split, networks, classic, names)
+            return evaluation_view(run_id, data, split, runs, classic, names)
         values = body().get("values")
         if (not isinstance(values, list) or len(values) != len(data.features)
                 or any(type(v) not in (int, float) or not -FLOAT_LIMIT <= v <= FLOAT_LIMIT for v in values)):
             raise ValueError("Enter a finite number for every feature.")
         return {"predictions": [(names.get(key, key), value)
-                                for key, value in predict_sample(values, networks, classic)]}
+                                for key, value in predict_sample(values, runs, classic)]}
 
     def start_manager():
         if "run_manager" not in app.extensions:
