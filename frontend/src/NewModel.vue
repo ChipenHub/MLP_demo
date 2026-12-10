@@ -11,6 +11,7 @@ const fields = ref({ target: '', features: [], drop: false })
 const stats = ref(null)
 const configure = ref(false)
 const config = ref({ train: 70, validation: 15, seed: 42, hidden: [32, 16], activation: 'ReLU', epochs: 150, rate: 0.001, algorithm: 'mlp', params: {} })
+const fixedMlpFields = new Set()
 const imported = ref(null)
 const artifacts = ref(null)
 const artifactError = ref('')
@@ -26,6 +27,23 @@ const splitRows = computed(() => {
   const tr = Math.floor(total * train / 100), v = Math.floor(total * (Number(train) + Number(validation)) / 100)
   return [['Training', train, tr], ['Validation', validation, v - tr], ['Test', 100 - train - validation, total - v]]
 })
+
+function applyDatasetDefaults() {
+  if (!configure.value || config.value.algorithm !== 'mlp') return
+  const rows = splitRows.value[0]?.[2]
+  const inputs = fields.value.features.length
+  if (!Number.isInteger(rows) || rows < 1 || !inputs ||
+      config.value.train + config.value.validation >= 100) return
+
+  let hidden = rows < 500 ? [16] : rows < 5000 ? [32, 16] : [64, 32]
+  // A single 16-unit layer already needs 16 * (inputs + 1) + 17 parameters.
+  if (rows < 5000 && 16 * (inputs + 1) + 17 > rows) hidden = [8]
+  if (!fixedMlpFields.has('hidden')) config.value.hidden = hidden
+  if (!fixedMlpFields.has('epochs')) config.value.epochs = rows < 5000 ? 100 : rows < 50000 ? 80 : 50
+}
+
+watch([configure, () => config.value.train, () => config.value.validation, () => config.value.algorithm],
+  applyDatasetDefaults)
 
 async function act(task) {
   if (busy.value) return
@@ -43,6 +61,10 @@ async function load(form) {
   const prior = imported.value
   if (prior && ![prior.target, ...prior.features].every(col => data.columns.includes(col))) {
     throw new Error('This CSV does not contain the columns in the imported configuration.')
+  }
+  if (!prior) {
+    fixedMlpFields.clear()
+    Object.assign(config.value, { activation: 'ReLU', rate: 0.001 })
   }
   source.value = data
   fields.value = prior ? { target: prior.target, features: [...prior.features], drop: prior.drop }
@@ -71,6 +93,11 @@ function importFile(event) {
     try { json = JSON.parse(await file.text()) }
     catch { throw new Error('Select a valid JSON configuration file.') }
     imported.value = await api('config/import', json)
+    fixedMlpFields.clear()
+    if (imported.value.training.algorithm === 'mlp') {
+      fixedMlpFields.add('hidden')
+      fixedMlpFields.add('epochs')
+    }
     config.value = imported.value.training
     source.value = null
     stats.value = null
@@ -108,6 +135,7 @@ function next() {
 }
 
 function resize(depth) {
+  fixedMlpFields.add('hidden')
   config.value.hidden = Array.from({ length: depth }, (_, i) => config.value.hidden[i] ?? 16)
 }
 
@@ -225,13 +253,13 @@ async function copyCode() {
         <select id="activation" v-model="config.activation"><option v-for="name in options.activations" :key="name">{{ name }}</option></select>
       </div>
       <div class="fields">
-        <label v-for="(_, i) in config.hidden" :key="i">Layer {{ i + 1 }} <input v-model.number="config.hidden[i]" type="number" min="1" max="256"></label>
+        <label v-for="(_, i) in config.hidden" :key="i">Layer {{ i + 1 }} <input v-model.number="config.hidden[i]" @input="fixedMlpFields.add('hidden')" type="number" min="1" max="256"></label>
       </div>
     </fieldset>
     <fieldset v-if="config.algorithm === 'mlp'" class="config-group">
       <legend>Training</legend>
       <div class="fields">
-        <label>Epochs <input v-model.number="config.epochs" type="number" min="1" max="1000"></label>
+        <label>Epochs <input v-model.number="config.epochs" @input="fixedMlpFields.add('epochs')" type="number" min="1" max="1000"></label>
         <label>Learning rate <input v-model.number="config.rate" type="number" step="any" min="0.00001" max="0.1"></label>
       </div>
     </fieldset>
