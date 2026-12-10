@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
 import { api, message } from './api.js'
+import IrisDemo from './IrisDemo.vue'
 import TableView from './TableView.vue'
 
 const emit = defineEmits(['created'])
@@ -80,6 +81,11 @@ function builtInForm(key) {
 }
 
 function selectBuiltIn() {
+  if (builtIn.value === 'iris') {
+    source.value = imported.value = stats.value = null
+    error.value = ''
+    return
+  }
   if (builtIn.value) act(() => load(builtInForm(builtIn.value)))
 }
 
@@ -210,8 +216,10 @@ async function copyCode() {
       <select id="builtin" v-model="builtIn" :disabled="busy" @change="selectBuiltIn">
         <option disabled value="">Select a dataset</option>
         <option v-for="[key, label] in options.datasets" :key="key" :value="key">{{ label }}</option>
+        <option value="iris">Iris (鸢尾花分类)</option>
       </select>
     </div>
+    <IrisDemo v-if="builtIn === 'iris'" />
     <dl v-if="imported && !source" class="facts"><dt>CSV file</dt><dd>{{ imported.dataset }}</dd></dl>
     <template v-if="source">
       <h2>Data preview</h2>

@@ -12,6 +12,7 @@ from werkzeug.exceptions import HTTPException
 from .artifacts import configuration, fields, filename, import_configuration, parse_config, python_script
 from .classical import ALGORITHMS
 from .data import BUILT_INS, DATASET_DIR, Dataset, Source, built_in
+from .iris import iris_demo
 from .evaluation import baselines, compare, predict_sample
 from .runs import RunManager, load_result
 from .training import ACTIVATIONS
@@ -70,6 +71,7 @@ def evaluation_view(run_id, data, split, runs, classic, names):
 
 def create_app(database=Path("runs/workbench.sqlite3")):
     app = Flask(__name__, static_url_path="/assets")
+    app.register_blueprint(iris_demo())
     app.config.update(TRUSTED_HOSTS=["127.0.0.1", "localhost"], MAX_CONTENT_LENGTH=16 * MB + 65536)
     drafts, classic_cache = OrderedDict(), OrderedDict()
     drafts_lock, classic_lock = Lock(), Lock()
