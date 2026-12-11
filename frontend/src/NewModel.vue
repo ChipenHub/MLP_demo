@@ -1,7 +1,6 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
 import { api, message } from './api.js'
-import IrisDemo from './IrisDemo.vue'
 import TableView from './TableView.vue'
 
 const emit = defineEmits(['created'])
@@ -11,7 +10,7 @@ const source = ref(null)
 const fields = ref({ target: '', features: [], drop: false })
 const stats = ref(null)
 const configure = ref(false)
-const config = ref({ train: 70, validation: 15, seed: 42, hidden: [32, 16], activation: 'ReLU', epochs: 150, rate: 0.001, algorithm: 'mlp', params: {}, task: 'regression' })
+const config = ref({ train: 70, validation: 15, seed: 42, hidden: [32, 16], activation: 'ReLU', epochs: 150, rate: 0.001, algorithm: 'mlp', params: {}, task: 'regression', device: 'auto' })
 const fixedMlpFields = new Set()
 const imported = ref(null)
 const artifacts = ref(null)
@@ -65,7 +64,8 @@ async function load(form) {
   }
   if (!prior) {
     fixedMlpFields.clear()
-    config.value.task = 'regression'
+    config.value.task = data.task
+    if (data.task === 'classification') updateAlgorithm('mlp')
     Object.assign(config.value, { activation: 'ReLU', rate: 0.001 })
   }
   source.value = data
@@ -82,11 +82,6 @@ function builtInForm(key) {
 }
 
 function selectBuiltIn() {
-  if (builtIn.value === 'iris') {
-    source.value = imported.value = stats.value = null
-    error.value = ''
-    return
-  }
   if (builtIn.value) act(() => load(builtInForm(builtIn.value)))
 }
 
@@ -217,17 +212,15 @@ async function copyCode() {
       <select id="builtin" v-model="builtIn" :disabled="busy" @change="selectBuiltIn">
         <option disabled value="">Select a dataset</option>
         <option v-for="[key, label] in options.datasets" :key="key" :value="key">{{ label }}</option>
-        <option value="iris">Iris classification</option>
       </select>
     </div>
-    <IrisDemo v-if="builtIn === 'iris'" />
     <dl v-if="imported && !source" class="facts"><dt>CSV file</dt><dd>{{ imported.dataset }}</dd></dl>
     <template v-if="source">
       <h2>Data preview</h2>
       <dl class="facts"><dt>File</dt><dd>{{ source.name }}</dd><dt>Rows</dt><dd>{{ source.rows }}</dd></dl>
       <TableView :headers="source.columns" :rows="source.preview" />
       <form class="stack" novalidate @submit.prevent="next">
-        <label v-if="!source.builtin">Training task
+        <label>Training task
           <select v-model="config.task" @change="fieldsChanged(); config.task === 'classification' && updateAlgorithm('mlp')">
             <option value="regression">Regression</option><option value="classification">Classification</option>
           </select>
@@ -277,6 +270,14 @@ async function copyCode() {
     <fieldset v-if="config.algorithm === 'mlp'" class="config-group">
       <legend>Training</legend>
       <div class="fields">
+        <label>Training device
+          <select v-model="config.device">
+            <option value="auto">Auto ({{ options.devices?.cuda ? 'CUDA' : options.devices?.mps ? 'MPS' : 'CPU' }})</option>
+            <option v-for="id in ['cuda', 'mps', 'cpu']" :key="id" :value="id" :disabled="!options.devices?.[id]">
+              {{ id.toUpperCase() }}{{ options.devices?.[id] ? '' : ' (unavailable)' }}
+            </option>
+          </select>
+        </label>
         <label>Epochs <input v-model.number="config.epochs" @input="fixedMlpFields.add('epochs')" type="number" min="1" max="1000"></label>
         <label>Learning rate <input v-model.number="config.rate" type="number" step="any" min="0.00001" max="0.1"></label>
       </div>

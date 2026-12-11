@@ -14,7 +14,7 @@ import torch
 
 from .classical import ALGORITHMS, fit_classical
 from .data import Dataset
-from .training import RunConfig, fit
+from .training import RunConfig, fit, resolve_device
 
 CHECKPOINT_EVERY = 10
 SUMMARY = "id, name, dataset, status, created, config, epoch, best, mae, error"
@@ -89,9 +89,11 @@ class RunManager:
                 CREATE INDEX IF NOT EXISTS runs_scope ON runs(scope, status);
                 CREATE INDEX IF NOT EXISTS events_run ON events(run_id, seq);
             """)
+            if "actual_device" not in {col["name"] for col in db.execute("PRAGMA table_info(runs)")}:
+                db.execute("ALTER TABLE runs ADD COLUMN actual_device TEXT")
             for row in db.execute("SELECT id FROM runs WHERE status IN ('Running', 'Pausing')").fetchall():
                 self.transition(db, row["id"], "Paused", "Interrupted; last checkpoint retained")
-        self.worker = Thread(target=self.work, name="cpu-training", daemon=True)
+        self.worker = Thread(target=self.work, name="model-training", daemon=True)
         self.worker.start()
 
     @contextmanager
@@ -116,6 +118,8 @@ class RunManager:
         self.worker.join()
 
     def submit(self, data, config):
+        if config.algorithm == "mlp":
+            resolve_device(config.device)
         split = config.split(data)
         blob = pack_data(data)
         with self.condition, self.db() as db:
@@ -149,7 +153,7 @@ class RunManager:
 
     def details(self, run_id):
         with self.condition, self.db() as db:
-            row = db.execute(f"SELECT {SUMMARY}, target, features, total, history FROM runs WHERE id = ?", (run_id,)).fetchone()
+            row = db.execute(f"SELECT {SUMMARY}, actual_device, target, features, total, history FROM runs WHERE id = ?", (run_id,)).fetchone()
             if row is None:
                 raise KeyError(run_id)
             item = self.summary(row)
@@ -176,6 +180,9 @@ class RunManager:
                                         status == "Running" and json.loads(row["config"]).get("algorithm", "mlp") == "mlp"):
                 self.transition(db, run_id, "Paused" if status == "Queued" else "Pausing")
             elif action == "resume" and status == "Paused":
+                config = RunConfig(**json.loads(row["config"]))
+                if config.algorithm == "mlp":
+                    resolve_device(config.device)
                 self.transition(db, run_id, "Queued", "Queued to resume")
             elif action == "delete":
                 db.execute("DELETE FROM runs WHERE id = ?", (run_id,))
@@ -239,7 +246,10 @@ class RunManager:
             config = RunConfig(**json.loads(row["config"]))
             if config.algorithm == "mlp":
                 checkpoint = unpack(row["checkpoint"]) if row["checkpoint"] else None
-                result = fit(data, config, lambda history, snapshot: self.progress(run_id, history, snapshot), checkpoint)
+                device = resolve_device(config.device)
+                with self.db() as db:
+                    db.execute("UPDATE runs SET actual_device = ? WHERE id = ?", (device.type, run_id))
+                result = fit(data, config, lambda history, snapshot: self.progress(run_id, history, snapshot), checkpoint, device)
                 history = result.pop("history")
                 best = result["state"]["epoch"]
                 epoch = len(history)

@@ -13,6 +13,31 @@ ACTIVATIONS = {"ReLU": nn.ReLU, "Leaky ReLU": nn.LeakyReLU, "Tanh": nn.Tanh,
                "Sigmoid": nn.Sigmoid, "GELU": nn.GELU}
 
 
+def available_devices():
+    return {"cuda": torch.cuda.is_available(), "mps": torch.backends.mps.is_available(), "cpu": True}
+
+
+def resolve_device(requested):
+    if requested == "cpu":
+        return CPU
+    available = available_devices()
+    if requested == "auto":
+        return torch.device(next(name for name, supported in available.items() if supported))
+    if not available.get(requested):
+        raise ValueError(f"Training device {requested} is unavailable in this PyTorch environment.")
+    return torch.device(requested)
+
+
+def cpu_snapshot(value):
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().clone()
+    if isinstance(value, dict):
+        return {key: cpu_snapshot(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [cpu_snapshot(item) for item in value]
+    return value
+
+
 @dataclass(frozen=True)
 class RunConfig:
     train: int
@@ -26,6 +51,7 @@ class RunConfig:
     params: dict = field(default_factory=dict)
 
     task: str = 'regression'
+    device: str = 'cpu'
 
     def split(self, data):
         if self.task == 'classification':
@@ -105,7 +131,8 @@ def predict(model, state, raw):
         return result * state["y_scale"] + state["y_mean"]
 
 
-def fit(data, config, progress, checkpoint=None):
+def fit(data, config, progress, checkpoint=None, device=None):
+    device = resolve_device(config.device) if device is None else device
     started = perf_counter()
     split = config.split(data)
     classes = list(data.classes) if config.task == "classification" else []
@@ -129,6 +156,9 @@ def fit(data, config, progress, checkpoint=None):
         torch.random.default_generator.manual_seed(split.seed)
         model = build_model(widths, config.activation)
         generator.set_state(torch.random.get_rng_state())
+    model.to(device)
+    x, y = x.to(device), y.to(device)
+    train_device, val_device = train_ids.to(device), val_ids.to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=config.rate)
     mse = nn.CrossEntropyLoss() if classes else nn.MSELoss()
     history, best, elapsed = [], float("inf"), 0.0
@@ -141,34 +171,35 @@ def fit(data, config, progress, checkpoint=None):
         best = history[state["epoch"] - 1][2]
 
     def snapshot():
-        return dict(model=model.state_dict(), optimizer=optimizer.state_dict(), rng=generator.get_state(),
+        return dict(model=cpu_snapshot(model.state_dict()), optimizer=cpu_snapshot(optimizer.state_dict()), rng=generator.get_state(),
                     best=dict(epoch=state["epoch"], weights=state["weights"]), history=history,
                     seconds=elapsed + perf_counter() - started)
 
     for epoch in range(len(history) + 1, config.epochs + 1):
         model.train()
         order = torch.randperm(len(train_ids), generator=generator, device=CPU)
-        for ids in train_ids[order].split(BATCH_SIZE):
+        for ids in train_device[order.to(device)].split(BATCH_SIZE):
             optimizer.zero_grad()
             mse(model(x[ids]), y[ids]).backward()
             optimizer.step()
         model.eval()
         with torch.no_grad():
-            train_loss = mse(model(x[train_ids]), y[train_ids]).item()
-            val_loss = mse(model(x[val_ids]), y[val_ids]).item()
+            train_loss = mse(model(x[train_device]), y[train_device]).item()
+            val_loss = mse(model(x[val_device]), y[val_device]).item()
         if not (isfinite(train_loss) and isfinite(val_loss)):
             raise ValueError("Loss is not finite. Check the data or use a smaller learning rate.")
         if val_loss < best:
             best = val_loss
-            state.update(epoch=epoch, weights={k: v.clone() for k, v in model.state_dict().items()})
+            state.update(epoch=epoch, weights=cpu_snapshot(model.state_dict()))
         history.append((epoch, train_loss, val_loss))
         progress(history, snapshot)
+    model.to(CPU)
     model.load_state_dict(state["weights"])
     truth = target[test_ids].double()
     prediction = predict(model, state, raw[test_ids]).double()
     if not prediction.isfinite().all():
         raise ValueError("Test predictions are not finite.")
-    return dict(state=state, history=history, seconds=elapsed + perf_counter() - started,
+    return dict(device=device.type, state=state, history=history, seconds=elapsed + perf_counter() - started,
                 mae=None if classes else (truth - prediction).abs().mean().item())
 
 

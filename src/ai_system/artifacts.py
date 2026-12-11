@@ -35,6 +35,9 @@ def parse_config(form):
         validated = {key: integer(params.get(key, default), low, high, label)
                      for key, label, default, low, high in ALGORITHMS[algorithm][1]}
         return RunConfig(train, validation, seed, [], "", 1, 0.0, algorithm, validated)
+    device = form.get("device", "auto")
+    if device not in ("auto", "cpu", "cuda", "mps"):
+        raise ValueError("Select a valid training device.")
     activation, rate, hidden = form.get("activation"), form.get("rate"), form.get("hidden")
     if not isinstance(activation, str) or activation not in ACTIVATIONS:
         raise ValueError("Select an activation function.")
@@ -43,7 +46,7 @@ def parse_config(form):
     if not isinstance(hidden, list) or not 1 <= len(hidden) <= 8:
         raise ValueError("Use one to eight hidden layers.")
     return RunConfig(train, validation, seed, [integer(n, 1, 256, "Layer width") for n in hidden], activation,
-                     integer(form.get("epochs"), 1, 1000, "Epochs"), rate, task=task)
+                     integer(form.get("epochs"), 1, 1000, "Epochs"), rate, task=task, device=device)
 
 
 def fields(form):
@@ -64,7 +67,7 @@ def filename(name):
     return name
 
 
-@lru_cache(maxsize=3)
+@lru_cache(maxsize=None)
 def builtin_digest(key):
     return built_in(key)[0].digest
 
@@ -142,6 +145,8 @@ def python_script(config):
                 test = config.split(data).ids[2]
                 scores = predict(model,state,torch.tensor(values[test,:-1]))
                 report = dict(classes=classes,best_epoch=state["epoch"],accuracy=float((scores.argmax(1).numpy()==values[test,-1]).mean()))
+            if config.algorithm == "mlp":
+                report["device"] = record["device"]
             print(json.dumps(report, indent=2))
 
 

@@ -12,6 +12,7 @@ BUILT_INS = {
     "housing": ("Housing prices", "housing.csv", "price_wan"),
     "diabetes": ("Diabetes progression", "diabetes_progression.csv", "progression_1y"),
     "friedman": ("Friedman nonlinear regression", "friedman.csv", "response"),
+    "iris": ("Iris classification", "iris.csv", "species"),
 }
 
 

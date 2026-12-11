@@ -139,6 +139,8 @@ async function action(item, command, body = {}) {
           <dt>Task</dt><dd>{{ model.config.task || 'regression' }}</dd><dt>Training (%)</dt><dd>{{ model.config.train }}</dd><dt>Validation (%)</dt><dd>{{ model.config.validation }}</dd><dt>Random seed</dt><dd>{{ model.config.seed }}</dd>
           <dt>Algorithm</dt><dd>{{ model.algorithm_label }}</dd>
           <template v-if="model.algorithm === 'mlp'">
+            <dt>Requested device</dt><dd>{{ (model.config.device || 'cpu').toUpperCase() }}</dd>
+            <dt>Training device</dt><dd>{{ model.actual_device?.toUpperCase() || (model.config.device ? '—' : 'CPU') }}</dd>
             <dt>Hidden layers</dt><dd>{{ model.config.hidden.length }}</dd><dt>Activation</dt><dd>{{ model.activation }}</dd><dt>Learning rate</dt><dd>{{ model.config.rate }}</dd>
           </template>
         </dl>

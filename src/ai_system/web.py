@@ -13,10 +13,9 @@ from .artifacts import configuration, fields, filename, import_configuration, pa
 from .classical import ALGORITHMS
 from .data import BUILT_INS, DATASET_DIR, Dataset, Source, built_in
 from .classification import classifier_evaluation, classifier_predictions
-from .iris import iris_demo
 from .evaluation import baselines, compare, predict_sample
 from .runs import RunManager, load_result
-from .training import ACTIVATIONS
+from .training import ACTIVATIONS, available_devices, resolve_device
 
 MB = 1024 ** 2
 FLOAT_LIMIT = float(np.finfo(np.float32).max)
@@ -76,7 +75,6 @@ def evaluation_view(run_id, data, split, runs, classic, names):
 
 def create_app(database=Path("runs/workbench.sqlite3")):
     app = Flask(__name__, static_url_path="/assets")
-    app.register_blueprint(iris_demo())
     app.config.update(TRUSTED_HOSTS=["127.0.0.1", "localhost"], MAX_CONTENT_LENGTH=16 * MB + 65536)
     drafts, classic_cache = OrderedDict(), OrderedDict()
     drafts_lock, classic_lock = Lock(), Lock()
@@ -131,7 +129,7 @@ def create_app(database=Path("runs/workbench.sqlite3")):
 
     @app.get("/api/options")
     def options():
-        return dict(datasets=[[key, item[0]] for key, item in BUILT_INS.items()], activations=list(ACTIVATIONS),
+        return dict(devices=available_devices(), datasets=[[key, item[0]] for key, item in BUILT_INS.items()], activations=list(ACTIVATIONS),
                     algorithms=[dict(id=key, label=label, params=params) for key, (label, params) in ALGORITHMS.items()])
 
     @app.get("/api/datasets/<key>")
@@ -159,7 +157,8 @@ def create_app(database=Path("runs/workbench.sqlite3")):
             drafts[token] = source
             if len(drafts) > 8:
                 drafts.popitem(last=False)
-        return dict(source=token, builtin=key if key in BUILT_INS else None, **source_view(source, target))
+        return dict(source=token, task="classification" if key == "iris" else "regression",
+                    builtin=key if key in BUILT_INS else None, **source_view(source, target))
 
     @app.post("/api/dataset/selection")
     def select_fields():
@@ -178,6 +177,8 @@ def create_app(database=Path("runs/workbench.sqlite3")):
         if error:
             return dict(**summary, error=error), 400
         config = parse_config(form)
+        if config.algorithm == "mlp":
+            resolve_device(config.device)
         split = config.split(data)
         distribution = [[label, *[int((data.values[ids.numpy(),-1]==i).sum()) for ids in split.ids]] for i,label in enumerate(data.classes)]
         exported = configuration(data, config, form.get("drop") is True)

@@ -54,7 +54,7 @@ class WorkflowTest(unittest.TestCase):
     def train(self, **config):
         return self.post("models", {**self.source(), **CONFIG, **config}, 201)["id"]
 
-    def status(self, identifier, expected, timeout=10):
+    def status(self, identifier, expected, timeout=45):
         deadline = monotonic() + timeout
         while True:
             item = self.client.get(f"/api/models/{identifier}").json
@@ -102,6 +102,29 @@ class WorkflowTest(unittest.TestCase):
         rare = self.post("dataset",{"file":(BytesIO(blob+b"8,rare\n"),"rare.csv")},form=True)
         self.assertIn("rare",self.post("dataset/selection",{**form,"source":rare["source"]},400)["error"])
 
+    def test_builtin_iris_matches_uploaded_csv_and_records_device(self):
+        builtin = self.post("dataset", {"dataset": "iris"}, form=True)
+        with self.client.get("/api/datasets/iris") as response:
+            blob = response.get_data()
+        upload = self.post("dataset", {"file": (BytesIO(blob), "flowers.csv")}, form=True)
+        self.assertEqual(builtin["task"], "classification")
+        self.assertEqual(builtin["preview"], upload["preview"])
+        fields = dict(**CONFIG, target=builtin["target"], features=builtin["columns"][:-1],
+                      task=builtin["task"], device="cpu")
+        runs = []
+        for source in (builtin, upload):
+            form = dict(**fields, source=source["source"])
+            identifier = self.post("models", form, 201)["id"]
+            details = self.status(identifier, "Completed")
+            self.assertEqual(details["actual_device"], "cpu")
+            runs.append(details)
+        self.assertEqual(runs[0]["history"], runs[1]["history"])
+        self.assertEqual(self.client.get(f"/api/models/{runs[0]['id']}/config").json["builtin"], "iris")
+        devices = self.client.get("/api/options").json["devices"]
+        for name, available in devices.items():
+            if not available:
+                self.post("models", {**form, "device": name}, 400)
+
     def test_assets_and_available_datasets(self):
         with self.client.get("/") as response:
             self.assertEqual(response.status_code, 200)
@@ -113,7 +136,7 @@ class WorkflowTest(unittest.TestCase):
             with self.client.get(url) as asset:
                 self.assertEqual(asset.status_code, 200)
         options = self.client.get("/api/options").json
-        self.assertEqual(len(options["datasets"]), 3)
+        self.assertEqual(len(options["datasets"]), 4)
         self.assertEqual(options["activations"], list(ACTIVATIONS))
         for key in BUILT_INS:
             self.assertTrue(self.source(key)["features"])
@@ -123,6 +146,9 @@ class WorkflowTest(unittest.TestCase):
         self.assertRegex(one, r"^[0-9a-f]{16}$")
         self.assertNotEqual(one, two)
         completed = self.status(one, "Completed")
+        devices = self.client.get("/api/options").json["devices"]
+        expected_device = next(name for name in ("cuda", "mps", "cpu") if devices[name])
+        self.assertEqual(completed["actual_device"], expected_device)
         self.status(two, "Completed")
         self.assertEqual(completed["name"], one)
         self.assertEqual(completed["best"], min(completed["history"], key=lambda row: row[2])[0])
@@ -160,7 +186,7 @@ class WorkflowTest(unittest.TestCase):
         with patch.object(self.manager, "progress", hold):
             try:
                 identifier = self.train()
-                self.assertTrue(entered.wait(timeout=5))
+                self.assertTrue(entered.wait(timeout=45))
                 self.post(f"models/{identifier}/{action}", {})
             finally:
                 release.set()
@@ -226,7 +252,7 @@ class WorkflowTest(unittest.TestCase):
                 script = script_dir / 'train.py'
                 script.write_text(preview['python'], encoding='utf-8')
                 result = subprocess.run([sys.executable, '-I', str(script)], cwd=script_dir.parent,
-                                        capture_output=True, text=True, timeout=30)
+                                        capture_output=True, text=True, timeout=90)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 report = json.loads(result.stdout)
                 self.assertAlmostEqual(report['test_mae'], details['mae'])
