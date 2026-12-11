@@ -48,14 +48,14 @@ def load_result(blob):
 
 def pack_data(data):
     buffer = BytesIO()
-    np.savez(buffer, values=data.values, rows=data.rows)
+    np.savez(buffer, values=data.values, rows=data.rows, classes=np.asarray(data.classes,dtype=str))
     return buffer.getvalue()
 
 
 def unpack_data(row):
     with np.load(BytesIO(row["data"]), allow_pickle=False) as arrays:
         return Dataset(row["dataset"], row["digest"], row["total"], row["target"], json.loads(row["features"]),
-                       arrays["values"], arrays["rows"])
+                       arrays["values"], arrays["rows"], tuple(arrays["classes"].tolist()) if "classes" in arrays else ())
 
 
 class TrainingStopped(Exception):

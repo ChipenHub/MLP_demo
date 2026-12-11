@@ -64,6 +64,44 @@ class WorkflowTest(unittest.TestCase):
                 self.fail(f"Expected {expected}, found {item['status']}: {item['error']}")
             sleep(0.015)
 
+    def test_uploaded_classification_roundtrip(self):
+        from sklearn.datasets import load_iris
+        iris = load_iris(as_frame=True)
+        table = iris.data.copy()
+        table["species"] = iris.target.map(dict(enumerate(iris.target_names)))
+        for labels in (table.species, (iris.target > 0).astype(int)):
+            table["species"] = labels
+            blob = table.to_csv(index=False).encode()
+            upload = self.post("dataset", {"file":(BytesIO(blob),"flowers.csv")},form=True)
+            form = dict(**CONFIG,source=upload["source"],target="species",features=list(iris.data.columns),
+                        task="classification",drop=False)
+            exported = self.post("config/preview",form)
+            self.assertTrue(all(min(row[1:])>0 for row in exported["distribution"]))
+            self.assertEqual(self.post("config/import",exported["config"])["training"]["task"],"classification")
+            model = self.post("models",form,201)["id"]
+            self.status(model,"Completed")
+            score = self.client.get(f"/api/models/{model}/evaluation").json
+            self.assertEqual(sum(score["counts"]),23)
+            prediction = self.post(f"models/{model}/predict",{"values":iris.data.iloc[0].tolist()})["predictions"][0]
+            self.assertIn(prediction[1],score["classes"])
+            self.assertAlmostEqual(sum(prediction[2:]),1,places=5)
+            with TemporaryDirectory() as temp:
+                script = Path(temp)/"run.py"
+                script.write_text(exported["python"],encoding="utf8")
+                (script.parent/"flowers.csv").write_bytes(blob)
+                report = json.loads(subprocess.check_output([sys.executable,str(script)]))
+                self.assertAlmostEqual(report["accuracy"],score["scores"][0][1],places=6)
+
+    def test_invalid_classification_input(self):
+        blob = b"x,label\n1,001\n2,001\n3,001\n4,1\n5,1\n6,1\n?,1\n7,\n"
+        source = self.post("dataset",{"file":(BytesIO(blob),"example.csv")},form=True)
+        form = dict(source=source["source"],features=["x"],target="label",task="classification")
+        summary = self.post("dataset/selection",form,400)
+        self.assertEqual(summary["invalid_rows"],[7,8])
+        self.assertEqual(summary["classes"],[["001",3],["1",3]])
+        rare = self.post("dataset",{"file":(BytesIO(blob+b"8,rare\n"),"rare.csv")},form=True)
+        self.assertIn("rare",self.post("dataset/selection",{**form,"source":rare["source"]},400)["error"])
+
     def test_assets_and_available_datasets(self):
         with self.client.get("/") as response:
             self.assertEqual(response.status_code, 200)

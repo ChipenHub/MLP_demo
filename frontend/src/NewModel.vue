@@ -11,7 +11,7 @@ const source = ref(null)
 const fields = ref({ target: '', features: [], drop: false })
 const stats = ref(null)
 const configure = ref(false)
-const config = ref({ train: 70, validation: 15, seed: 42, hidden: [32, 16], activation: 'ReLU', epochs: 150, rate: 0.001, algorithm: 'mlp', params: {} })
+const config = ref({ train: 70, validation: 15, seed: 42, hidden: [32, 16], activation: 'ReLU', epochs: 150, rate: 0.001, algorithm: 'mlp', params: {}, task: 'regression' })
 const fixedMlpFields = new Set()
 const imported = ref(null)
 const artifacts = ref(null)
@@ -65,6 +65,7 @@ async function load(form) {
   }
   if (!prior) {
     fixedMlpFields.clear()
+    config.value.task = 'regression'
     Object.assign(config.value, { activation: 'ReLU', rate: 0.001 })
   }
   source.value = data
@@ -131,7 +132,7 @@ function fieldsChanged() {
 
 function next() {
   act(async () => {
-    try { stats.value = await api('dataset/selection', { source: source.value.source, ...fields.value }) }
+    try { stats.value = await api('dataset/selection', { source: source.value.source, task: config.value.task, ...fields.value }) }
     catch (failure) {
       if ('rows' in (failure.payload || {})) stats.value = failure.payload
       throw failure
@@ -216,7 +217,7 @@ async function copyCode() {
       <select id="builtin" v-model="builtIn" :disabled="busy" @change="selectBuiltIn">
         <option disabled value="">Select a dataset</option>
         <option v-for="[key, label] in options.datasets" :key="key" :value="key">{{ label }}</option>
-        <option value="iris">Iris (鸢尾花分类)</option>
+        <option value="iris">Iris classification</option>
       </select>
     </div>
     <IrisDemo v-if="builtIn === 'iris'" />
@@ -226,11 +227,18 @@ async function copyCode() {
       <dl class="facts"><dt>File</dt><dd>{{ source.name }}</dd><dt>Rows</dt><dd>{{ source.rows }}</dd></dl>
       <TableView :headers="source.columns" :rows="source.preview" />
       <form class="stack" novalidate @submit.prevent="next">
+        <label v-if="!source.builtin">Training task
+          <select v-model="config.task" @change="fieldsChanged(); config.task === 'classification' && updateAlgorithm('mlp')">
+            <option value="regression">Regression</option><option value="classification">Classification</option>
+          </select>
+        </label>
+        <p v-if="config.task === 'classification'">Select numeric inputs and one class label (text or numbers). Each class needs at least three valid samples.</p>
         <div><label for="target">Target</label> <select id="target" v-model="fields.target" @change="fieldsChanged"><option v-for="col in source.columns" :key="col">{{ col }}</option></select></div>
         <fieldset><legend>Input features</legend><div class="feature-list">
           <label v-for="col in features" :key="col"><input v-model="fields.features" type="checkbox" :value="col" @change="fieldsChanged"> {{ col }}</label>
         </div></fieldset>
         <dl v-if="stats" class="facts"><dt>Valid rows</dt><dd>{{ stats.rows }}</dd><dt>Invalid rows</dt><dd>{{ stats.dropped }}</dd></dl>
+        <p v-if="stats?.invalid_rows?.length">Invalid feature or missing label at data rows: {{ stats.invalid_rows.join(', ') }} (first 20)</p>
         <label v-if="stats?.dropped"><input v-model="fields.drop" type="checkbox"> Drop {{ stats.dropped }} invalid {{ stats.dropped === 1 ? 'row' : 'rows' }}</label>
         <button class="primary" type="submit" :disabled="busy">Continue</button>
       </form>
@@ -244,12 +252,14 @@ async function copyCode() {
         <label>Validation (%) <input v-model.number="config.validation" type="number" min="1" max="98"></label>
         <label>Random seed <input v-model.number="config.seed" type="number" min="0" max="2147483647"></label>
       </div>
+      <TableView v-if="stats.classes" :headers="['Label','Valid rows']" :rows="stats.classes" />
+      <TableView v-if="artifacts?.distribution?.length" :headers="['Label','Training','Validation','Test']" :rows="artifacts.distribution" />
       <TableView :headers="['Partition', 'Share (%)', 'Rows']" :rows="splitRows" />
     </fieldset>
     <div class="actions">
       <label for="algorithm">Algorithm</label>
       <select id="algorithm" :value="config.algorithm" @change="updateAlgorithm($event.target.value)">
-        <option v-for="item in options.algorithms" :key="item.id" :value="item.id">{{ item.label }}</option>
+        <option v-for="item in options.algorithms.filter(a => config.task !== 'classification' || a.id === 'mlp')" :key="item.id" :value="item.id">{{ item.label }}</option>
       </select>
     </div>
     <fieldset v-if="config.algorithm === 'mlp'" class="config-group">

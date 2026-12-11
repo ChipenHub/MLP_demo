@@ -136,15 +136,15 @@ async function action(item, command, body = {}) {
         <h2>Configuration</h2>
         <dl class="facts">
           <dt>Dataset</dt><dd>{{ model.dataset }}</dd><dt>Target</dt><dd>{{ model.target }}</dd><dt>Features</dt><dd>{{ model.features.join(', ') }}</dd>
-          <dt>Training (%)</dt><dd>{{ model.config.train }}</dd><dt>Validation (%)</dt><dd>{{ model.config.validation }}</dd><dt>Random seed</dt><dd>{{ model.config.seed }}</dd>
+          <dt>Task</dt><dd>{{ model.config.task || 'regression' }}</dd><dt>Training (%)</dt><dd>{{ model.config.train }}</dd><dt>Validation (%)</dt><dd>{{ model.config.validation }}</dd><dt>Random seed</dt><dd>{{ model.config.seed }}</dd>
           <dt>Algorithm</dt><dd>{{ model.algorithm_label }}</dd>
           <template v-if="model.algorithm === 'mlp'">
             <dt>Hidden layers</dt><dd>{{ model.config.hidden.length }}</dd><dt>Activation</dt><dd>{{ model.activation }}</dd><dt>Learning rate</dt><dd>{{ model.config.rate }}</dd>
           </template>
         </dl>
         <template v-if="model.history.length">
-          <h2>Loss by epoch</h2><PlotView :points="model.history" :epochs="model.epochs" :best="model.best" />
-          <details><summary>Epoch history</summary><TableView :headers="['Epoch', 'Training MSE', 'Validation MSE']" :rows="model.history" numeric /></details>
+          <h2>Loss by epoch</h2><PlotView :classification="model.config.task === 'classification'" :points="model.history" :epochs="model.epochs" :best="model.best" />
+          <details><summary>Epoch history</summary><TableView :headers="['Epoch', 'Training loss', 'Validation loss']" :rows="model.history" numeric /></details>
         </template>
         <h2>Training record</h2>
         <TableView :headers="['Time (UTC)', 'Event']" :rows="model.events" />

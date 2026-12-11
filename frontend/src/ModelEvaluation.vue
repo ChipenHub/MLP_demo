@@ -46,11 +46,19 @@ function predict() {
   <p v-if="error" class="error" role="alert">{{ error }}</p>
   <template v-if="data">
     <h2>Model comparison</h2>
-    <ResultTable :headers="['Model', 'R²', 'RMSE', 'MAE', 'Training (s)']" :rows="data.scores" />
+    <ResultTable :headers="['Model', 'R虏', 'RMSE', 'MAE', 'Training (s)']" :rows="data.scores" />
     <h2>Test predictions</h2>
     <div class="actions"><label for="model">Model</label>
       <select id="model" :value="data.model" :disabled="busy" @change="load($event.target.value)"><option v-for="[key, label] in data.models" :key="key" :value="key">{{ label }}</option></select>
     </div>
+    <template v-if="data.task === 'classification'">
+      <h3>Confusion matrix</h3>
+      <TableView v-if="data.classes.length <= 20" :headers="['Actual / predicted', ...data.classes]"
+        :rows="data.classes.map((name,i) => [name,...data.classes.map((_,j) => data.matrix.find(([a,b])=>a===i && b===j)?.[2] ?? 0)])" />
+      <ResultTable v-else :headers="['Actual','Predicted','Count']" :rows="data.matrix.map(([i,j,n]) => [data.classes[i],data.classes[j],n])" />
+      <ResultTable :headers="['Class','Test samples']" :rows="data.classes.map((name,i)=>[name,data.counts[i]])" />
+    </template>
+    <template v-else>
     <PlotView :points="data.plot" />
     <TableView :headers="['Source row', 'Actual', 'Predicted']" :rows="data.rows" numeric />
     <div v-if="data.count > 10" class="actions">
@@ -61,11 +69,12 @@ function predict() {
         <button type="button" :disabled="busy || data.page === data.pages" @click="load(data.model, data.page + 1)">Next</button>
       </template>
     </div>
+    </template>
     <h2>Single prediction</h2>
     <form class="stack" novalidate @submit.prevent="predict">
       <div class="fields"><label v-for="(col, i) in data.features" :key="col">{{ col }} <input v-model.number="sample[i]" type="number" step="any"></label></div>
       <button class="primary" type="submit" :disabled="busy">Predict</button>
     </form>
-    <ResultTable v-if="predictions" :headers="['Model', data.target]" :rows="predictions" />
+    <ResultTable v-if="predictions" :headers="['Model', data.target, ...(data.classes || []).map(c => 'P(' + c + ')')]" :rows="predictions" />
   </template>
 </template>

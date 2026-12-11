@@ -12,6 +12,7 @@ from werkzeug.exceptions import HTTPException
 from .artifacts import configuration, fields, filename, import_configuration, parse_config, python_script
 from .classical import ALGORITHMS
 from .data import BUILT_INS, DATASET_DIR, Dataset, Source, built_in
+from .classification import classifier_evaluation, classifier_predictions
 from .iris import iris_demo
 from .evaluation import baselines, compare, predict_sample
 from .runs import RunManager, load_result
@@ -30,8 +31,12 @@ def body():
 
 def selection(source, form):
     target, features = fields(form)
-    data = Dataset.select(source, target, features)
+    data = Dataset.select(source, target, features, form.get("task","regression"))
     summary = dict(rows=len(data.rows), dropped=data.dropped)
+    if data.classes:
+        counts = np.bincount(data.values[:,-1].astype(int))
+        summary["classes"] = list(zip(data.classes,counts.tolist()))
+        summary["invalid_rows"] = np.setdiff1d(np.arange(1,data.total+1),data.rows)[:20].tolist()
     if len(data.rows) < 3:
         return data, summary, "Select input columns with at least three valid rows."
     if data.dropped and form.get("drop") is not True:
@@ -173,9 +178,10 @@ def create_app(database=Path("runs/workbench.sqlite3")):
         if error:
             return dict(**summary, error=error), 400
         config = parse_config(form)
-        config.split(data)
+        split = config.split(data)
+        distribution = [[label, *[int((data.values[ids.numpy(),-1]==i).sum()) for ids in split.ids]] for i,label in enumerate(data.classes)]
         exported = configuration(data, config, form.get("drop") is True)
-        return dict(config=exported, python=python_script(exported))
+        return dict(config=exported, python=python_script(exported), distribution=distribution)
 
     @app.get("/api/models")
     def list_models():
@@ -231,13 +237,17 @@ def create_app(database=Path("runs/workbench.sqlite3")):
         runs = {row["id"]: load_result(row["result"]) for row in related}
         names = {row["id"]: f"{ALGORITHMS[runs[row['id']].get('algorithm', 'mlp')][0]}: {row['name']}"
                  for row in related}
-        classic = classic_models(scope, data, split)
+        if config.task == "classification" and request.method == "GET":
+            return classifier_evaluation(data,split,runs,names,request.args.get("model",run_id))
+        classic = None if config.task == "classification" else classic_models(scope, data, split)
         if request.method == "GET":
             return evaluation_view(run_id, data, split, runs, classic, names)
         values = body().get("values")
         if (not isinstance(values, list) or len(values) != len(data.features)
                 or any(type(v) not in (int, float) or not -FLOAT_LIMIT <= v <= FLOAT_LIMIT for v in values)):
             raise ValueError("Enter a finite number for every feature.")
+        if config.task == "classification":
+            return classifier_predictions(data,split,runs,names,values)
         return {"predictions": [(names.get(key, key), value)
                                 for key, value in predict_sample(values, runs, classic)]}
 

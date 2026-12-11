@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import { format } from './format.js'
 
-const props = defineProps({ points: Array, epochs: Number, best: Number })
+const props = defineProps({ points: Array, epochs: Number, best: Number, classification: Boolean })
 const left = 82, right = 540, top = 12, bottom = 206
 const loss = computed(() => props.epochs != null)
 const scales = computed(() => {
@@ -40,7 +40,7 @@ const bestRow = computed(() => props.points.find(row => row[0] === props.best))
       <path class="axis" :d="`M${left},${top} V${bottom} H${right}`" />
       <text v-for="n in scales.xTicks" :key="n" :x="scales.x(n)" :y="bottom + 17" text-anchor="middle">{{ format(n) }}</text>
       <text :x="(left + right) / 2" y="248" text-anchor="middle">{{ loss ? 'Epoch' : 'Actual' }}</text>
-      <text x="17" y="109" transform="rotate(-90 17 109)" text-anchor="middle">{{ loss ? 'MSE' : 'Predicted' }}</text>
+      <text x="17" y="109" transform="rotate(-90 17 109)" text-anchor="middle">{{ loss ? (classification ? 'Cross-entropy' : 'MSE') : 'Predicted' }}</text>
       <g v-if="loss">
         <polyline class="series" :points="line(1)" />
         <polyline class="series secondary" :points="line(2)" />

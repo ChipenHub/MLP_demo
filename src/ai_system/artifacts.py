@@ -6,7 +6,7 @@ from textwrap import dedent
 
 from . import training
 from .classical import ALGORITHMS, PYTHON_IMPORTS, PYTHON_SECTIONS
-from .data import BUILT_INS, built_in, numeric_rows, read_table
+from .data import BUILT_INS, built_in, classified_rows, numeric_rows, read_table
 from .training import ACTIVATIONS, RunConfig
 
 
@@ -20,6 +20,9 @@ def parse_config(form):
     algorithm = form.get("algorithm", "mlp")
     if not isinstance(algorithm, str) or algorithm not in ALGORITHMS:
         raise ValueError("Select an algorithm.")
+    task = form.get("task","regression")
+    if task not in ("regression","classification") or (task=="classification" and algorithm!="mlp"):
+        raise ValueError("Classification supports MLP only.")
     train = integer(form.get("train"), 1, 98, "Training percentage")
     validation = integer(form.get("validation"), 1, 98, "Validation percentage")
     if train + validation >= 100:
@@ -40,7 +43,7 @@ def parse_config(form):
     if not isinstance(hidden, list) or not 1 <= len(hidden) <= 8:
         raise ValueError("Use one to eight hidden layers.")
     return RunConfig(train, validation, seed, [integer(n, 1, 256, "Layer width") for n in hidden], activation,
-                     integer(form.get("epochs"), 1, 1000, "Epochs"), rate)
+                     integer(form.get("epochs"), 1, 1000, "Epochs"), rate, task=task)
 
 
 def fields(form):
@@ -104,7 +107,7 @@ import pandas as pd"""
         learning = "\n\n\n".join([PYTHON_IMPORTS, imports, getsource(training.RunConfig).strip(),
                                     getsource(training.Split).strip(),
                                     *(getsource(section).strip() for section in PYTHON_SECTIONS)])
-    return "\n\n\n".join((numpy_and_csv, learning, getsource(read_table).strip(), getsource(numeric_rows).strip()))
+    return "\n\n\n".join((numpy_and_csv, learning, getsource(read_table).strip(), getsource(numeric_rows).strip(), getsource(classified_rows).strip()))
 
 
 def python_script(config):
@@ -118,15 +121,27 @@ def python_script(config):
         def main():
             torch.set_num_threads(1)
             csv = Path(__file__).resolve().with_name(CONFIG["dataset"])
-            table = read_table(csv.read_bytes())
+            classification = CONFIG["training"].get("task") == "classification"
+            table = read_table(csv.read_bytes(), CONFIG["target"] if classification else None)
             features = CONFIG["features"]
-            values, rows = numeric_rows(table, CONFIG["target"], features)
+            classes = []
+            if classification:
+                values, rows, classes = classified_rows(table, CONFIG["target"], features)
+            else:
+                values, rows = numeric_rows(table, CONFIG["target"], features)
             if len(rows) < len(table) and not CONFIG["drop"]:
                 raise ValueError("Invalid rows found; review the CSV or allow dropping them in CONFIG.")
-            data = SimpleNamespace(values=values, rows=rows, features=features)
+            data = SimpleNamespace(values=values, rows=rows, features=features, classes=classes)
             config = RunConfig(**CONFIG["training"])
             record = {call}
             report = {{{metric}, "test_mae": record["mae"]}}
+            if classification:
+                state = record["state"]
+                model = build_model(state["widths"], state["activation"])
+                model.load_state_dict(state["weights"])
+                test = config.split(data).ids[2]
+                scores = predict(model,state,torch.tensor(values[test,:-1]))
+                report = dict(classes=classes,best_epoch=state["epoch"],accuracy=float((scores.argmax(1).numpy()==values[test,-1]).mean()))
             print(json.dumps(report, indent=2))
 
 

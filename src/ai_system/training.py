@@ -25,7 +25,11 @@ class RunConfig:
     algorithm: str = "mlp"
     params: dict = field(default_factory=dict)
 
+    task: str = 'regression'
+
     def split(self, data):
+        if self.task == 'classification':
+            return Split.stratified(data.values[:, -1], self.train, self.validation, self.seed)
         return Split.create(len(data.rows), self.train, self.validation, self.seed)
 
 
@@ -39,6 +43,37 @@ class Split:
     @property
     def counts(self):
         return tuple(map(len, self.ids))
+
+    @classmethod
+    def stratified(cls, labels, train_pct, val_pct, seed):
+        labels = torch.as_tensor(labels, dtype=torch.long)
+        counts = labels.bincount()
+        n = len(labels)
+        train = n * train_pct // 100
+        end = n * (train_pct + val_pct) // 100
+        if min(train, end-train, n-end) < len(counts) or counts.min().item() < 3:
+            raise ValueError("Each partition needs space for every class. Adjust the split percentages.")
+        def allocate(sizes, total, reserve):
+            ideal = sizes.double() * total / sizes.sum()
+            shares = ideal.floor().long().clamp(min=1).minimum(sizes-reserve)
+            while shares.sum() != total:
+                delta = total-int(shares.sum())
+                eligible = shares < sizes-reserve if delta > 0 else shares > 1
+                residual = ideal-shares if delta > 0 else shares-ideal
+                k = min(abs(delta), int(eligible.sum()))
+                indices = residual.masked_fill(~eligible, -float("inf")).topk(k).indices
+                shares[indices] += 1 if delta > 0 else -1
+            return shares
+        tr = allocate(counts, train, 2)
+        va = allocate(counts-tr, end-train, 1)
+        gen = torch.Generator().manual_seed(seed)
+        parts = [[],[],[]]
+        for label in range(len(counts)):
+            ids = torch.where(labels == label)[0]
+            ids = ids[torch.randperm(len(ids), generator=gen)]
+            for dst, chunk in zip(parts, ids.tensor_split([int(tr[label]),int(tr[label]+va[label])])):
+                dst.append(chunk)
+        return cls(train_pct,val_pct,seed,tuple(torch.cat(p) for p in parts))
 
     @classmethod
     def create(cls, count, train_pct, val_pct, seed):
@@ -65,13 +100,16 @@ def predict(model, state, raw):
     model.eval()
     with torch.no_grad():
         result = model((raw - state["x_mean"]) / state["x_scale"])
+        if state.get("classes"):
+            return result.softmax(dim=1)
         return result * state["y_scale"] + state["y_mean"]
 
 
 def fit(data, config, progress, checkpoint=None):
     started = perf_counter()
     split = config.split(data)
-    widths = [len(data.features), *config.hidden, 1]
+    classes = list(data.classes) if config.task == "classification" else []
+    widths = [len(data.features), *config.hidden, len(classes) or 1]
     values = torch.as_tensor(data.values, dtype=torch.float32, device=CPU)
     raw, target = values[:, :-1], values[:, -1:]
     train_ids, val_ids, test_ids = split.ids
@@ -83,13 +121,16 @@ def fit(data, config, progress, checkpoint=None):
     x, y = (raw - x_mean) / x_scale, (target - y_mean) / y_scale
     state = dict(widths=widths, activation=config.activation, x_mean=x_mean, x_scale=x_scale,
                  y_mean=y_mean, y_scale=y_scale)
+    if classes:
+        y = target.flatten().long()
+        state["classes"] = classes
     generator = torch.Generator(device=CPU)
     with _INIT_LOCK, torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(split.seed)
         model = build_model(widths, config.activation)
         generator.set_state(torch.random.get_rng_state())
     optimizer = torch.optim.Adam(model.parameters(), lr=config.rate)
-    mse = nn.MSELoss()
+    mse = nn.CrossEntropyLoss() if classes else nn.MSELoss()
     history, best, elapsed = [], float("inf"), 0.0
     if checkpoint:
         model.load_state_dict(checkpoint["model"])
@@ -128,7 +169,7 @@ def fit(data, config, progress, checkpoint=None):
     if not prediction.isfinite().all():
         raise ValueError("Test predictions are not finite.")
     return dict(state=state, history=history, seconds=elapsed + perf_counter() - started,
-                mae=(truth - prediction).abs().mean().item())
+                mae=None if classes else (truth - prediction).abs().mean().item())
 
 
 def infer(record, values):
@@ -137,4 +178,5 @@ def infer(record, values):
     model = build_model(state["widths"], state["activation"], device="meta")
     model.load_state_dict(state["weights"], assign=True)
     raw = torch.as_tensor(values, dtype=torch.float32, device=CPU)
-    return predict(model, state, raw).flatten().numpy()
+    output = predict(model, state, raw).numpy()
+    return output if state.get("classes") else output.flatten()
