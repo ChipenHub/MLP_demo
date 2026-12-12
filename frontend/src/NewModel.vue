@@ -11,6 +11,7 @@ const fields = ref({ target: '', features: [], drop: false })
 const stats = ref(null)
 const configure = ref(false)
 const config = ref({ train: 70, validation: 15, seed: 42, hidden: [32, 16], activation: 'ReLU', epochs: 150, rate: 0.001, algorithm: 'mlp', params: {}, task: 'regression', device: 'auto' })
+const searchText = ref({ search_seeds: '', search_rates: '', search_dropouts: '' })
 const fixedMlpFields = new Set()
 const imported = ref(null)
 const artifacts = ref(null)
@@ -101,6 +102,7 @@ function importFile(event) {
       fixedMlpFields.add('epochs')
     }
     config.value = imported.value.training
+    for (const key of Object.keys(searchText.value)) searchText.value[key] = config.value[key].join(', ')
     source.value = null
     stats.value = null
     configure.value = false
@@ -150,7 +152,9 @@ function updateAlgorithm(id) {
 }
 
 function requestConfig() {
-  return { source: source.value.source, ...fields.value, ...config.value }
+  const search = Object.fromEntries(Object.entries(searchText.value).map(([key, text]) =>
+    [key, text.trim().split(/[,\s]+/).filter(Boolean).map(Number)]))
+  return { source: source.value.source, ...fields.value, ...config.value, ...search }
 }
 
 function submit() {
@@ -160,7 +164,7 @@ function submit() {
   })
 }
 
-watch([configure, config], (_, __, cleanup) => {
+watch([configure, config, searchText], (_, __, cleanup) => {
   artifacts.value = null
   artifactError.value = ''
   copied.value = false
@@ -248,6 +252,10 @@ async function copyCode() {
       <TableView v-if="stats.classes" :headers="['Label','Valid rows']" :rows="stats.classes" />
       <TableView v-if="artifacts?.distribution?.length" :headers="['Label','Training','Validation','Test']" :rows="artifacts.distribution" />
       <TableView :headers="['Partition', 'Share (%)', 'Rows']" :rows="splitRows" />
+      <div class="fields">
+        <label>Cross-validation folds <input v-model.number="config.cv_folds" type="number" min="2" max="10" placeholder="Off"></label>
+      </div>
+      <p>Optional: 2–10 folds on the training and validation rows. The original test set stays separate.</p>
     </fieldset>
     <div class="actions">
       <label for="algorithm">Algorithm</label>
@@ -281,6 +289,13 @@ async function copyCode() {
         <label>Epochs <input v-model.number="config.epochs" @input="fixedMlpFields.add('epochs')" type="number" min="1" max="1000"></label>
         <label>Learning rate <input v-model.number="config.rate" type="number" step="any" min="0.00001" max="0.1"></label>
       </div>
+      <div class="fields">
+        <label>Dropout probability <input v-model.number="config.dropout" type="number" min="0" max="0.95" step="any" placeholder="Off"></label>
+        <label>Early stopping patience <input v-model.number="config.patience" type="number" min="0" max="1000" placeholder="Off"></label>
+        <label>Minimum loss improvement <input v-model.number="config.min_delta" type="number" min="0" max="1" step="any" placeholder="0"></label>
+        <label>LR plateau patience <input v-model.number="config.lr_patience" type="number" min="0" max="1000" placeholder="Off"></label>
+        <label>LR reduction factor <input v-model.number="config.lr_factor" type="number" min="0.01" max="0.99" step="any" placeholder="0.5"></label>
+      </div>
     </fieldset>
     <fieldset v-else class="config-group">
       <legend>Parameters</legend>
@@ -289,6 +304,16 @@ async function copyCode() {
           <input v-model.number="config.params[key]" type="number" :min="min" :max="max">
         </label>
       </div>
+    </fieldset>
+    <fieldset v-if="config.algorithm === 'mlp'" class="config-group">
+      <legend>Hyperparameter search</legend>
+      <p>Enter comma-separated candidates (up to 24 combinations). Blank uses the single value above. Training seeds change initialization and batch order, not the data split. Trials are ranked by validation loss.</p>
+      <div class="fields">
+        <label>Training seeds <input v-model="searchText.search_seeds" type="text" placeholder="42, 99"></label>
+        <label>Learning rates <input v-model="searchText.search_rates" type="text" placeholder="0.001, 0.003"></label>
+        <label>Dropout probabilities <input v-model="searchText.search_dropouts" type="text" placeholder="0, 0.2"></label>
+      </div>
+      <p v-if="artifacts?.trials">{{ artifacts.trials }} trial(s)</p>
     </fieldset>
     <div class="actions">
       <button type="button" :disabled="busy" @click="configure = false; error = ''">Back</button>
@@ -301,10 +326,11 @@ async function copyCode() {
     <p v-if="artifactError" class="error" role="alert">{{ artifactError }}</p>
     <template v-if="artifacts">
       <div class="actions">
-        <button type="button" @click="copyCode">{{ copied ? 'Copied' : 'Copy Python' }}</button>
+        <button v-if="artifacts.python" type="button" @click="copyCode">{{ copied ? 'Copied' : 'Copy Python' }}</button>
         <a v-if="source.builtin" :href="`/api/datasets/${source.builtin}`">Download CSV</a>
       </div>
-      <pre tabindex="0"><code>{{ artifacts.python }}</code></pre>
+      <pre v-if="artifacts.python" tabindex="0"><code>{{ artifacts.python }}</code></pre>
+      <p v-else>Search and cross-validation use the workbench queue. Export configuration to run this experiment again in the workbench.</p>
     </template>
   </section>
 </template>

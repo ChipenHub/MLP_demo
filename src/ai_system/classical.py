@@ -32,20 +32,23 @@ def make_estimator(algorithm, params, seed, train_count):
     raise ValueError("Select an algorithm.")
 
 
-def fit_classical(data, config):
-    train, validation, test = (part.numpy() for part in config.split(data).ids)
+def fit_classical(data, config, *, split=None, evaluate_test=True):
+    split = config.split(data) if split is None else split
+    train, validation, test = (part.numpy() for part in split.ids)
     x, y = data.values[:, :-1].astype(float), data.values[:, -1].astype(float)
     model = make_estimator(config.algorithm, config.params, config.seed, len(train))
     started = perf_counter()
     with threadpool_limits(limits=1):
         model.fit(x[train], y[train])
         seconds = perf_counter() - started
-        validation_prediction = model.predict(x[validation])
-        test_prediction = model.predict(x[test])
-    if not np.isfinite(test_prediction).all() or not np.isfinite(validation_prediction).all():
-        raise ValueError("Predictions are not finite.")
-    return dict(model=model, seconds=seconds, mae=float(np.abs(y[test] - test_prediction).mean()),
-                validation_mae=float(np.abs(y[validation] - validation_prediction).mean()))
+        def mae(ids):
+            prediction = model.predict(x[ids])
+            if not np.isfinite(prediction).all():
+                raise ValueError("Predictions are not finite.")
+            return float(np.abs(y[ids] - prediction).mean())
+
+        return dict(model=model, seconds=seconds, mae=mae(test) if evaluate_test else None,
+                    validation_mae=mae(validation) if len(validation) else None)
 PYTHON_IMPORTS = '''\
 from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
 from sklearn.neighbors import KNeighborsRegressor

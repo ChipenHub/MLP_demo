@@ -40,6 +40,8 @@ input[type='number'] { width: 9rem; max-width: 100%; }
 .actions { margin-block: .5rem; }
 .stack .actions { margin: 0; }
 .model-actions { white-space: nowrap; margin: 0; }
+button.trial-toggle { margin-right: .35rem; padding: 0 .2rem; border-color: transparent; background: transparent; color: var(--blue); }
+.trial-row > td { max-width: none; }
 .confirm { padding: .4rem .6rem; border: 1px solid var(--border); }
 .config-group { width: 100%; }
 .config-group .table-scroll { margin-top: .75rem; }

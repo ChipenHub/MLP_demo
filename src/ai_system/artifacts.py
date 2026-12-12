@@ -7,6 +7,7 @@ from textwrap import dedent
 from . import training
 from .classical import ALGORITHMS, PYTHON_IMPORTS, PYTHON_SECTIONS
 from .data import BUILT_INS, built_in, classified_rows, numeric_rows, read_table
+from .experiments import MAX_TRIALS, search_enabled, trial_count
 from .training import ACTIVATIONS, RunConfig
 
 
@@ -14,6 +15,24 @@ def integer(value, low, high, label):
     if type(value) is not int or not low <= value <= high:
         raise ValueError(f"{label} must be an integer from {low} to {high}.")
     return value
+
+
+def number(value, low, high, label):
+    if type(value) not in (float, int) or not low <= value <= high:
+        raise ValueError(f"{label} must be a number from {low} to {high}.")
+    return float(value)
+
+
+def optional(form, key, default=0):
+    value = form.get(key)
+    return default if value is None or value == "" else value
+
+
+def candidates(form, key, parser, low, high, label):
+    values = optional(form, key, [])
+    if not isinstance(values, list) or len(values) > MAX_TRIALS:
+        raise ValueError(f"{label} must have at most {MAX_TRIALS} entries.")
+    return list(dict.fromkeys(parser(value, low, high, label) for value in values))
 
 
 def parse_config(form):
@@ -28,25 +47,39 @@ def parse_config(form):
     if train + validation >= 100:
         raise ValueError("Reserve at least 1% for the test set.")
     seed = integer(form.get("seed"), 0, 2147483647, "Random seed")
+    cv_folds = optional(form, "cv_folds")
+    if type(cv_folds) is not int or (cv_folds != 0 and not 2 <= cv_folds <= 10):
+        raise ValueError("CV folds must be blank or an integer from 2 to 10.")
     if algorithm != "mlp":
         params = form.get("params", {})
         if not isinstance(params, dict) or set(params) - {key for key, *_ in ALGORITHMS[algorithm][1]}:
             raise ValueError("Invalid algorithm parameters.")
         validated = {key: integer(params.get(key, default), low, high, label)
                      for key, label, default, low, high in ALGORITHMS[algorithm][1]}
-        return RunConfig(train, validation, seed, [], "", 1, 0.0, algorithm, validated)
+        return RunConfig(train, validation, seed, [], "", 1, 0.0, algorithm, validated, cv_folds=cv_folds)
     device = form.get("device", "auto")
     if device not in ("auto", "cpu", "cuda", "mps"):
         raise ValueError("Select a valid training device.")
     activation, rate, hidden = form.get("activation"), form.get("rate"), form.get("hidden")
     if not isinstance(activation, str) or activation not in ACTIVATIONS:
         raise ValueError("Select an activation function.")
-    if type(rate) not in (float, int) or not 0.00001 <= rate <= 0.1:
-        raise ValueError("Learning rate must be from 0.00001 to 0.1.")
+    rate = number(rate, 0.00001, 0.1, "Learning rate")
     if not isinstance(hidden, list) or not 1 <= len(hidden) <= 8:
         raise ValueError("Use one to eight hidden layers.")
-    return RunConfig(train, validation, seed, [integer(n, 1, 256, "Layer width") for n in hidden], activation,
-                     integer(form.get("epochs"), 1, 1000, "Epochs"), rate, task=task, device=device)
+    config = RunConfig(train, validation, seed, [integer(n, 1, 256, "Layer width") for n in hidden], activation,
+                       integer(form.get("epochs"), 1, 1000, "Epochs"), rate, task=task, device=device,
+                       dropout=number(optional(form, "dropout"), 0, 0.95, "Dropout"),
+                       patience=integer(optional(form, "patience"), 0, 1000, "Early stopping patience"),
+                       min_delta=number(optional(form, "min_delta"), 0, 1, "Minimum improvement"),
+                       lr_patience=integer(optional(form, "lr_patience"), 0, 1000, "LR plateau patience"),
+                       lr_factor=number(optional(form, "lr_factor", 0.5), 0.01, 0.99, "LR reduction factor"),
+                       cv_folds=cv_folds,
+                       search_seeds=candidates(form, "search_seeds", integer, 0, 2147483647, "Search seeds"),
+                       search_rates=candidates(form, "search_rates", number, 0.00001, 0.1, "Search learning rates"),
+                       search_dropouts=candidates(form, "search_dropouts", number, 0, 0.95, "Search dropout rates"))
+    if trial_count(config) > MAX_TRIALS:
+        raise ValueError(f"The search can have at most {MAX_TRIALS} combinations.")
+    return config
 
 
 def fields(form):
@@ -114,6 +147,9 @@ import pandas as pd"""
 
 
 def python_script(config):
+    parameters = RunConfig(**config["training"])
+    if search_enabled(parameters) or parameters.cv_folds:
+        return None
     mlp = config["training"]["algorithm"] == "mlp"
     dependencies = "numpy, pandas, torch" if mlp else "numpy, pandas, torch, scikit-learn"
     header = f"# Requires: {dependencies}\n\n"
@@ -140,7 +176,7 @@ def python_script(config):
             report = {{{metric}, "test_mae": record["mae"]}}
             if classification:
                 state = record["state"]
-                model = build_model(state["widths"], state["activation"])
+                model = build_model(state["widths"], state["activation"], dropout=state["dropout"])
                 model.load_state_dict(state["weights"])
                 test = config.split(data).ids[2]
                 scores = predict(model,state,torch.tensor(values[test,:-1]))

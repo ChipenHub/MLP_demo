@@ -15,7 +15,8 @@ import torch
 
 from ai_system.classical import ALGORITHMS
 from ai_system.data import BUILT_INS, Dataset, built_in
-from ai_system.evaluation import baselines, compare
+from ai_system.evaluation import baselines, compare, regression_diagnostics
+from ai_system.experiments import fold_splits
 from ai_system.runs import RunManager, unpack
 from ai_system.training import ACTIVATIONS, RunConfig, fit, infer
 from ai_system.web import create_app
@@ -259,6 +260,87 @@ class WorkflowTest(unittest.TestCase):
                 if algorithm == 'mlp':
                     self.assertEqual(report['best_epoch'], details['best'])
 
+    def test_search_progress_pause_restart_and_cv_diagnostics(self):
+        form = dict(**self.source(), **CONFIG, device="cpu", cv_folds=3,
+                    search_seeds=[7, 21], search_rates=[0.001], search_dropouts=[0.2], patience=3)
+        preview = self.post("config/preview", form)
+        self.assertEqual((preview["trials"], preview["folds"]), (2, 3))
+        self.assertEqual(self.post("config/import", preview["config"]), preview["config"])
+        self.post("config/preview", {**form, "search_rates": [0.001 * n for n in range(1, 14)]}, 400)
+        entered, release = Event(), Event()
+        progress = self.manager.progress
+
+        def hold(run_id, history, snapshot):
+            if self.manager.active_unit == ("trial", 2) and len(history) == 2:
+                entered.set()
+                release.wait(timeout=15)
+            progress(run_id, history, snapshot)
+
+        with patch.object(self.manager, "progress", hold):
+            identifier = self.post("models", form, 201)["id"]
+            try:
+                self.assertTrue(entered.wait(timeout=15))
+                listing = self.client.get("/api/models").json[0]
+                first, second = listing["trials"]
+                self.assertEqual(first["status"], "Completed")
+                self.assertEqual((second["status"], second["epoch"]), ("Running", 1))
+                self.post(f"models/{identifier}/pause", {})
+            finally:
+                release.set()
+            self.assertEqual(self.status(identifier, "Paused")["trials"][1]["epoch"], 2)
+
+        self.manager.close()
+        self.manager = self.app.extensions["run_manager"] = RunManager(self.manager.path)
+        with patch.object(self.manager, "fit_unit", wraps=self.manager.fit_unit) as trained:
+            self.post(f"models/{identifier}/resume", {})
+            done = self.status(identifier, "Completed")
+            self.assertEqual(trained.call_count, 4)  # resumed trial plus three folds, no rerun of trial 1
+            self.assertTrue(all(call.kwargs["evaluate_test"] is False for call in trained.call_args_list))
+            self.assertIn("dropout_rng", trained.call_args_list[0].args[3])
+        self.assertEqual(done["trials"][0], first)
+        self.assertEqual(done["units_done"], 5)
+        self.assertEqual(done["best_trial"], min(done["trials"], key=lambda trial: trial["score"])["number"])
+        result = self.client.get(f"/api/models/{identifier}/evaluation?feature=rooms").json
+        self.assertEqual(sum(fold["count"] for fold in result["cv"]["folds"]), 425)
+        self.assertEqual([row[0] for row in result["cv"]["summary"]], ["R²", "RMSE", "MAE"])
+        diagnostics = result["diagnostics"]
+        self.assertEqual(diagnostics["feature"], "rooms")
+        self.assertEqual(sum(row[2] for row in diagnostics["histogram"]), 75)
+        self.assertEqual(sum(row[2] for row in diagnostics["segments"]), 75)
+        self.assertEqual(sorted(diagnostics["quantiles"]), diagnostics["quantiles"])
+        prediction = self.post(f"models/{identifier}/predict", {"values": result["defaults"]})
+        self.assertEqual(len(prediction["predictions"]), 3)
+
+    def test_failed_candidate_does_not_block_other_trials(self):
+        fit_unit = self.manager.fit_unit
+
+        def fail_first(run_id, data, config, *args, **kwargs):
+            if config.fit_seed == 7:
+                raise ValueError("Unusable candidate.")
+            return fit_unit(run_id, data, config, *args, **kwargs)
+
+        with self.assertLogs("ai_system.runs", level="ERROR"), patch.object(self.manager, "fit_unit", fail_first):
+            run = self.train(device="cpu", search_seeds=[7, 21])
+            done = self.status(run, "Completed")
+        self.assertEqual(done["best_trial"], 2)
+        self.assertEqual(done["trials"][0]["error"], "Unusable candidate.")
+        self.assertEqual([unit["status"] for unit in done["trials"]], ["Failed", "Completed"])
+
+    def test_classification_and_classical_cross_validation(self):
+        iris = self.post("models", {**self.source("iris"), **CONFIG, "task": "classification",
+                                    "device": "cpu", "cv_folds": 3, "dropout": 0.1}, 201)["id"]
+        tree = self.train(algorithm="tree", cv_folds=3)
+        iris_run = self.status(iris, "Completed")
+        self.assertNotIn("trials", iris_run)
+        result = self.client.get(f"/api/models/{iris}/evaluation").json
+        self.assertEqual([row[0] for row in result["cv"]["summary"]], ["Accuracy", "Macro F1"])
+        self.assertEqual(sum(row[-1] for row in result["by_class"]), 23)
+        self.assertEqual(sum(row[2] for row in result["calibration"]), 23)
+        self.status(tree, "Completed")
+        result = self.client.get(f"/api/models/{tree}/evaluation").json
+        self.assertEqual(len(result["cv"]["folds"]), 3)
+        self.assertEqual(len(result["scores"]), 3)
+
     def test_upload_consent_and_invalid_settings(self):
         source = self.post("dataset", {"file": (BytesIO(b"x,y\n1,2\n2,4\n3,6\n4,8\n5,10\n6,12\ninf,14\n"), "sample.csv")}, form=True)
         self.assertEqual(source["preview"][-1], [None, 14])
@@ -293,6 +375,52 @@ class ModelTest(unittest.TestCase):
                 self.assertEqual(record["state"]["activation"], activation)
                 self.assertLess(min(row[2] for row in history), 0.5 * history[0][2])
                 self.assertTrue(np.isfinite(record["mae"]))
+
+    def test_epoch_checkpoint_restores_dropout_early_stop_and_lr_scheduler(self):
+        source, target = built_in("housing")
+        data = Dataset.select(source, target, list(source.table.columns[:-1]))
+        config = RunConfig(**{**CONFIG, "rate": 0.0001, "epochs": 20}, dropout=0.25, patience=5,
+                           min_delta=1.0, lr_patience=1, lr_factor=0.5)
+        baseline = fit(data, config, lambda *_: None)
+        checkpoint = None
+
+        class Interrupted(Exception):
+            pass
+
+        def stop(history, snapshot):
+            nonlocal checkpoint
+            if len(history) == 3:
+                checkpoint = snapshot()
+                raise Interrupted
+
+        with self.assertRaises(Interrupted):
+            fit(data, config, stop)
+        resumed = fit(data, config, lambda *_: None, checkpoint)
+        self.assertEqual(resumed["history"], baseline["history"])
+        self.assertEqual(resumed["mae"], baseline["mae"])
+        self.assertEqual(len(resumed["history"]), 6)
+        self.assertEqual(resumed["history"][3][3], config.rate * config.lr_factor)
+
+    def test_fold_partition_and_constant_residuals(self):
+        source, target = built_in("iris")
+        data = Dataset.select(source, target, list(source.table.columns[:-1]), "classification")
+        config = RunConfig(**CONFIG, task="classification", cv_folds=5)
+        split = config.split(data)
+        folds = fold_splits(data, config, split)
+        development = set(torch.cat(split.ids[:2]).tolist())
+        seen = set()
+        for fold in folds:
+            train, validation, heldout = (set(part.tolist()) for part in fold.ids)
+            self.assertEqual(train | validation | heldout, development)
+            self.assertFalse(train & validation or train & heldout or validation & heldout or seen & heldout)
+            for part in (train, validation, heldout):
+                self.assertEqual(set(data.values[list(part), -1]), {0, 1, 2})
+            seen.update(heldout)
+        self.assertEqual(seen, development)
+        test = np.array([[1, 0], [1, 0]], dtype=np.float32)
+        summary = regression_diagnostics(test, np.array([1e30, 1e30]), ["x"], 0)
+        self.assertEqual(summary["histogram"], [[1e30, 1e30, 2]])
+        self.assertEqual(len(summary["segments"]), 1)
 
     def test_classical_models_and_metrics_on_known_linear_data(self):
         values = np.arange(100, dtype=np.float32)

@@ -22,11 +22,19 @@ From **Models**, open **New model**. Upload a CSV (UTF-8 or GB18030, up to 16 Mi
 
 Select **Iris classification** to load the bundled [iris.csv](src/ai_system/datasets/iris.csv) with **Classification** and `species` preselected. All four built-ins enter the same editable workflow as uploading their CSV. The MLP accepts text or numeric class labels. Each class needs at least three valid rows, and each partition needs enough room for every class. Review the class counts before training. After training, compare accuracy and macro F1 against the training majority baseline, inspect the confusion matrix, or enter measurements to get a class and its probabilities.
 
-**Import configuration** loads settings from a JSON file. **Export configuration** is available on the configuration form and in model details. The JSON contains settings, not datasets or weights. Built-in datasets reopen automatically; for an uploaded dataset, select a CSV with the same columns. To run the Python shown below the form, save it beside the CSV of the same name and install the libraries listed in the script. Built-in CSVs can be downloaded from the code section.
+MLP settings include optional **Dropout**, **Early stopping patience**, and **LR plateau patience**. Leave them blank to keep the original training behavior. Early stopping still delivers the epoch with the lowest validation loss; the details page shows actual epochs and the learning rate used each epoch.
 
-Runs, checkpoints, and training records are stored in `runs/workbench.sqlite3`. MLP runs can pause and resume at epoch boundaries; a checkpoint is also saved every 10 epochs. Other algorithms can pause while queued, but their fit cannot be suspended once it starts.
+**Hyperparameter search** runs the grid of candidate training seeds, learning rates, and dropout probabilities (at most 24 trials). A blank candidate field uses its base setting. Training seeds do not change the data split. Open the triangle beside a model in **Models** to see trial progress and the winner by validation loss. Only the winner is scored on the original test set.
 
-For regression, **Evaluation** compares completed runs trained on the same data, fields, and split against the training mean and linear regression. Test predictions are shown in the target column's original units.
+**Cross-validation folds** optionally evaluates a configuration on 2–10 folds of the training and validation rows. An MLP gets a separate inner validation split to choose its epoch. The original test rows are never used for CV. When combined with search, CV runs on the selected configuration and is not nested CV; treat the original test score as the separate final check.
+
+**Import configuration** loads settings from a JSON file. **Export configuration** is available on the configuration form and in model details. The JSON contains settings, not datasets or weights. Built-in datasets reopen automatically; for an uploaded dataset, select a CSV with the same columns. For a single fit without CV, save the generated Python beside the CSV of the same name and install the listed libraries. Search and CV use the workbench queue; export their JSON to run them again in the workbench.
+
+Runs, checkpoints, and training records are stored in `runs/workbench.sqlite3`. MLP runs can pause and resume at epoch boundaries; a checkpoint is also saved every 10 epochs. Completed trials and folds are reused on resume. Other algorithms can pause while queued, but their fit cannot be suspended once it starts.
+
+For regression, **Evaluation** compares completed runs trained on the same data, fields, and split against the training mean and linear regression. Predictions and errors use the target column's original units. The page includes residuals, absolute-error percentiles, and error by feature range; classification shows per-class scores and a confidence calibration table.
+
+To rebuild the Vue frontend after editing it, run `npm ci` and `npm run build` in `frontend/`. Vite writes the assets directly to `src/ai_system/static/`; no copy step is needed.
 
 | Path | Contents |
 | --- | --- |

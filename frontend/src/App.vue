@@ -7,6 +7,7 @@ import NewModel from './NewModel.vue'
 import PlotView from './PlotView.vue'
 import RunActions from './RunActions.vue'
 import TableView from './TableView.vue'
+import TrialTable from './TrialTable.vue'
 
 const route = ref(location.hash)
 const modelPath = computed(() => /^#\/models\/([a-f0-9]{16})(\/evaluation)?$/.exec(route.value))
@@ -17,6 +18,7 @@ const model = ref(null)
 const rename = ref('')
 const pendingDelete = ref(null)
 const filter = ref('All')
+const openTrials = ref({})
 const visible = computed(() => models.value.filter(item => filter.value === 'All' || item.status === filter.value))
 const busy = ref(false)
 const error = ref('')
@@ -104,11 +106,21 @@ async function action(item, command, body = {}) {
           <table>
             <thead><tr><th v-for="label in ['Name', 'Dataset', 'Algorithm', 'Status', 'Progress', 'Created (UTC)', 'Actions']" :key="label" scope="col">{{ label }}</th></tr></thead>
             <tbody>
-              <tr v-for="item in visible" :key="item.id">
-                <td><a :href="modelLink(item.id)">{{ item.name }}</a></td><td>{{ item.dataset }}</td><td>{{ item.algorithm_label }}</td><td>{{ item.status }}</td>
-                <td>{{ item.epoch }} / {{ item.epochs }}</td><td>{{ item.created.slice(0, 19).replace('T', ' ') }}</td>
-                <td><RunActions :model="item" :busy="busy" @action="action" /></td>
-              </tr>
+              <template v-for="item in visible" :key="item.id">
+                <tr>
+                  <td><button v-if="item.trials?.length" type="button" class="trial-toggle"
+                    :aria-expanded="Boolean(openTrials[item.id])" :aria-label="`Trials for ${item.name}`"
+                    :aria-controls="`trials-${item.id}`" @click="openTrials[item.id] = !openTrials[item.id]">{{ openTrials[item.id] ? '▴' : '▾' }}</button>
+                    <a :href="modelLink(item.id)">{{ item.name }}</a></td>
+                  <td>{{ item.dataset }}</td><td>{{ item.algorithm_label }}</td><td>{{ item.status }}</td>
+                  <td>{{ item.units_total ? `${item.units_done} / ${item.units_total} tasks` : `${item.epoch} / ${item.epochs}` }}</td>
+                  <td>{{ item.created.slice(0, 19).replace('T', ' ') }}</td>
+                  <td><RunActions :model="item" :busy="busy" @action="action" /></td>
+                </tr>
+                <tr v-if="item.trials?.length && openTrials[item.id]" class="trial-row" :id="`trials-${item.id}`">
+                  <td colspan="7"><TrialTable :model="item" /></td>
+                </tr>
+              </template>
               <tr v-if="!visible.length"><td colspan="7">No models</td></tr>
             </tbody>
           </table>
@@ -127,11 +139,20 @@ async function action(item, command, body = {}) {
         </form>
         <dl class="facts">
           <dt>ID</dt><dd>{{ model.id }}</dd><dt>Status</dt><dd>{{ model.status }}</dd>
-          <dt>{{ model.algorithm === 'mlp' ? 'Epoch' : 'Progress' }}</dt><dd>{{ model.epoch }} / {{ model.epochs }}</dd>
+          <template v-if="model.units_total"><dt>Experiment tasks</dt><dd>{{ model.units_done }} / {{ model.units_total }}</dd></template>
+          <template v-if="model.active_unit || !model.units_total || model.status === 'Completed'">
+            <dt>{{ model.active_unit ? `${model.active_unit[0]} ${model.active_unit[1]} epoch` : model.algorithm === 'mlp' ? 'Epoch / limit' : 'Progress' }}</dt>
+            <dd>{{ model.epoch }} / {{ model.epochs }}</dd>
+          </template>
+          <template v-if="model.best_trial"><dt>Best trial</dt><dd>{{ model.best_trial }}</dd></template>
           <template v-if="model.best"><dt>Best epoch</dt><dd>{{ model.best }}</dd></template>
+          <template v-if="model.status === 'Completed' && model.config.patience && model.epoch < model.epochs">
+            <dt>Training ended</dt><dd>Early stopping</dd>
+          </template>
           <template v-if="model.mae != null"><dt>Test MAE</dt><dd>{{ format(model.mae) }}</dd></template>
         </dl>
-        <progress v-if="['Queued', 'Running', 'Pausing'].includes(model.status)" :value="model.epoch" :max="model.epochs" aria-label="Training progress"></progress>
+        <progress v-if="['Queued', 'Running', 'Pausing'].includes(model.status)"
+          :value="model.units_total ? model.units_done : model.epoch" :max="model.units_total || model.epochs" aria-label="Training progress"></progress>
         <p v-if="model.error" class="error" role="alert">{{ model.error }}</p>
         <h2>Configuration</h2>
         <dl class="facts">
@@ -141,12 +162,24 @@ async function action(item, command, body = {}) {
           <template v-if="model.algorithm === 'mlp'">
             <dt>Requested device</dt><dd>{{ (model.config.device || 'cpu').toUpperCase() }}</dd>
             <dt>Training device</dt><dd>{{ model.actual_device?.toUpperCase() || (model.config.device ? '—' : 'CPU') }}</dd>
-            <dt>Hidden layers</dt><dd>{{ model.config.hidden.length }}</dd><dt>Activation</dt><dd>{{ model.activation }}</dd><dt>Learning rate</dt><dd>{{ model.config.rate }}</dd>
+            <dt>Hidden layers</dt><dd>{{ model.config.hidden.length }}</dd><dt>Activation</dt><dd>{{ model.activation }}</dd>
+            <dt>Base learning rate</dt><dd>{{ model.config.rate }}</dd>
+            <dt>Base dropout</dt><dd>{{ model.config.dropout || 'Off' }}</dd>
+            <dt>Early stopping patience</dt><dd>{{ model.config.patience || 'Off' }}</dd>
+            <dt>LR plateau patience</dt><dd>{{ model.config.lr_patience || 'Off' }}</dd>
           </template>
         </dl>
+        <template v-if="model.trials?.length"><h2>Search trials</h2><TrialTable :model="model" /></template>
+        <template v-if="model.folds?.length">
+          <h2>Cross-validation</h2><TableView :headers="['Fold', 'Status', 'Epoch / limit', 'Error']"
+            :rows="model.folds.map(fold => [fold.number, fold.status, `${fold.epoch} / ${model.epochs}`, fold.error || ''])" />
+        </template>
         <template v-if="model.history.length">
-          <h2>Loss by epoch</h2><PlotView :classification="model.config.task === 'classification'" :points="model.history" :epochs="model.epochs" :best="model.best" />
-          <details><summary>Epoch history</summary><TableView :headers="['Epoch', 'Training loss', 'Validation loss']" :rows="model.history" numeric /></details>
+          <h2>Loss by epoch</h2><PlotView :classification="model.config.task === 'classification'" :points="model.history" :epochs="model.history.length" :best="model.best" />
+          <template v-if="model.history.some(row => row.length > 3)">
+            <h2>Learning rate by epoch</h2><PlotView :points="model.history.filter(row => row.length > 3)" :epochs="model.history.length" rate />
+          </template>
+          <details><summary>Epoch history</summary><TableView :headers="model.history.some(row => row.length > 3) ? ['Epoch', 'Training loss', 'Validation loss', 'Learning rate'] : ['Epoch', 'Training loss', 'Validation loss']" :rows="model.history" numeric /></details>
         </template>
         <h2>Training record</h2>
         <TableView :headers="['Time (UTC)', 'Event']" :rows="model.events" />

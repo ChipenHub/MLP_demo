@@ -2,16 +2,17 @@
 import { computed } from 'vue'
 import { format } from './format.js'
 
-const props = defineProps({ points: Array, epochs: Number, best: Number, classification: Boolean })
+const props = defineProps({ points: Array, epochs: Number, best: Number, classification: Boolean, rate: Boolean })
 const left = 82, right = 540, top = 12, bottom = 206
-const loss = computed(() => props.epochs != null)
+const byEpoch = computed(() => props.epochs != null)
+const axisLabel = computed(() => props.rate ? 'Learning rate' : byEpoch.value ? (props.classification ? 'Cross-entropy' : 'MSE') : 'Predicted')
 const scales = computed(() => {
   let xmin, xmax, ymin, ymax
-  if (loss.value) {
+  if (byEpoch.value) {
     xmin = props.epochs === 1 ? 0 : 1
     xmax = props.epochs
     ymin = 0
-    ymax = Math.max(1e-8, ...props.points.flatMap(([, a, b]) => [a, b]))
+    ymax = Math.max(1e-8, ...props.points.flatMap(([, a, b, rate]) => props.rate ? [rate] : [a, b]))
   } else {
     const values = props.points.flat()
     const low = Math.min(...values), high = Math.max(...values)
@@ -32,16 +33,20 @@ const bestRow = computed(() => props.points.find(row => row[0] === props.best))
 
 <template>
   <figure>
-    <svg viewBox="0 0 570 255" role="img" :aria-label="loss ? 'Training and validation loss by epoch' : 'Actual and predicted values'">
+    <svg viewBox="0 0 570 255" role="img" :aria-label="rate ? 'Learning rate by epoch' : byEpoch ? 'Training and validation loss by epoch' : 'Actual and predicted values'">
       <g v-for="n in scales.yTicks" :key="n">
         <line class="gridline" :x1="left" :x2="right" :y1="scales.y(n)" :y2="scales.y(n)" />
         <text :x="left - 7" :y="scales.y(n) + 4" text-anchor="end">{{ format(n) }}</text>
       </g>
       <path class="axis" :d="`M${left},${top} V${bottom} H${right}`" />
       <text v-for="n in scales.xTicks" :key="n" :x="scales.x(n)" :y="bottom + 17" text-anchor="middle">{{ format(n) }}</text>
-      <text :x="(left + right) / 2" y="248" text-anchor="middle">{{ loss ? 'Epoch' : 'Actual' }}</text>
-      <text x="17" y="109" transform="rotate(-90 17 109)" text-anchor="middle">{{ loss ? (classification ? 'Cross-entropy' : 'MSE') : 'Predicted' }}</text>
-      <g v-if="loss">
+      <text :x="(left + right) / 2" y="248" text-anchor="middle">{{ byEpoch ? 'Epoch' : 'Actual' }}</text>
+      <text x="17" y="109" transform="rotate(-90 17 109)" text-anchor="middle">{{ axisLabel }}</text>
+      <g v-if="rate">
+        <polyline class="series" :points="line(3)" />
+        <circle v-if="points.length === 1" class="dot" :cx="scales.x(points[0][0])" :cy="scales.y(points[0][3])" r="3" />
+      </g>
+      <g v-else-if="byEpoch">
         <polyline class="series" :points="line(1)" />
         <polyline class="series secondary" :points="line(2)" />
         <circle v-if="points.length === 1" class="dot" :cx="scales.x(points[0][0])" :cy="scales.y(points[0][1])" r="3" />
@@ -54,6 +59,6 @@ const bestRow = computed(() => props.points.find(row => row[0] === props.best))
         </circle>
       </g>
     </svg>
-    <figcaption v-if="loss"><span class="legend">Training</span><span class="legend secondary">Validation</span><span v-if="best" class="legend best">Best epoch</span></figcaption>
+    <figcaption v-if="byEpoch && !rate"><span class="legend">Training</span><span class="legend secondary">Validation</span><span v-if="best" class="legend best">Best epoch</span></figcaption>
   </figure>
 </template>

@@ -13,7 +13,8 @@ from .artifacts import configuration, fields, filename, import_configuration, pa
 from .classical import ALGORITHMS
 from .data import BUILT_INS, DATASET_DIR, Dataset, Source, built_in
 from .classification import classifier_evaluation, classifier_predictions
-from .evaluation import baselines, compare, predict_sample
+from .evaluation import baselines, compare, cv_summary, predict_sample, regression_diagnostics
+from .experiments import fold_splits, search_enabled, trial_count
 from .runs import RunManager, load_result
 from .training import ACTIVATIONS, available_devices, resolve_device
 
@@ -59,6 +60,9 @@ def evaluation_view(run_id, data, split, runs, classic, names):
     if model not in outputs:
         model = run_id
     predicted = outputs[model][0]
+    feature = request.args.get("feature", data.features[0])
+    feature_index = data.features.index(feature) if feature in data.features else 0
+    diagnostics = regression_diagnostics(data.values[test], predicted, data.features, feature_index)
     count = len(test)
     size = 25 if request.args.get("expanded") == "1" else 10
     pages = (count + size - 1) // size
@@ -69,7 +73,7 @@ def evaluation_view(run_id, data, split, runs, classic, names):
     return dict(scores=[[names.get(key, key), *metrics] for key, *metrics in scores],
                 models=[[key, names.get(key, key)] for key in outputs], model=model,
                 plot=[[float(actual[i]), float(predicted[i])] for i in samples], rows=rows,
-                page=page, pages=pages, count=count, target=data.target, features=data.features,
+                page=page, pages=pages, count=count, target=data.target, features=data.features, diagnostics=diagnostics,
                 defaults=np.median(data.values[train, :-1].astype(float), axis=0).tolist())
 
 
@@ -180,9 +184,11 @@ def create_app(database=Path("runs/workbench.sqlite3")):
         if config.algorithm == "mlp":
             resolve_device(config.device)
         split = config.split(data)
+        folds = fold_splits(data, config, split)
         distribution = [[label, *[int((data.values[ids.numpy(),-1]==i).sum()) for ids in split.ids]] for i,label in enumerate(data.classes)]
         exported = configuration(data, config, form.get("drop") is True)
-        return dict(config=exported, python=python_script(exported), distribution=distribution)
+        return dict(config=exported, python=python_script(exported), distribution=distribution,
+                    trials=trial_count(config) if search_enabled(config) else 0, folds=len(folds))
 
     @app.get("/api/models")
     def list_models():
@@ -238,11 +244,14 @@ def create_app(database=Path("runs/workbench.sqlite3")):
         runs = {row["id"]: load_result(row["result"]) for row in related}
         names = {row["id"]: f"{ALGORITHMS[runs[row['id']].get('algorithm', 'mlp')][0]}: {row['name']}"
                  for row in related}
-        if config.task == "classification" and request.method == "GET":
-            return classifier_evaluation(data,split,runs,names,request.args.get("model",run_id))
         classic = None if config.task == "classification" else classic_models(scope, data, split)
         if request.method == "GET":
-            return evaluation_view(run_id, data, split, runs, classic, names)
+            if config.task == "classification":
+                view = classifier_evaluation(data, split, runs, names, request.args.get("model", run_id))
+            else:
+                view = evaluation_view(run_id, data, split, runs, classic, names)
+            selected = runs.get(view["model"], {})
+            return dict(view, cv=cv_summary(selected.get("cv_folds", [])))
         values = body().get("values")
         if (not isinstance(values, list) or len(values) != len(data.features)
                 or any(type(v) not in (int, float) or not -FLOAT_LIMIT <= v <= FLOAT_LIMIT for v in values)):
@@ -267,7 +276,7 @@ def main():
     server = create_server(app, listen="127.0.0.1:8502", max_request_body_size=app.config["MAX_CONTENT_LENGTH"])
     manager = app.extensions["start_manager"]()
     try:
-        print("http://127.0.0.1:8502", flush=True)
+        print("127.0.0.1:8502", flush=True)
         server.run()
     finally:
         manager.close()
