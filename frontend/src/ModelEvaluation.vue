@@ -46,7 +46,7 @@ function predict() {
   <p v-if="error" class="error" role="alert">{{ error }}</p>
   <template v-if="data">
     <h2>Model comparison</h2>
-    <ResultTable :headers="['Model', 'R虏', 'RMSE', 'MAE', 'Training (s)']" :rows="data.scores" />
+    <ResultTable :headers="['Model', 'R²', 'RMSE', 'MAE', 'Training (s)']" :rows="data.scores" />
     <h2>Test predictions</h2>
     <div class="actions"><label for="model">Model</label>
       <select id="model" :value="data.model" :disabled="busy" @change="load($event.target.value)"><option v-for="[key, label] in data.models" :key="key" :value="key">{{ label }}</option></select>
